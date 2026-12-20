@@ -198,7 +198,7 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 101;
+const APP_VERSION = 102;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -2573,7 +2573,8 @@ function progOverviewHTML(){
   const perWeek = plan.schedule === "weekdays" ? plan.workouts.reduce((n, w) => n + w.days.length, 0) : plan.workouts.length;
   const others = plan.workouts.filter(w => w.id !== s.id);
   const lastEntry = last ? data.lifts.find(l => l.id === last.liftId) : null;
-  return `<div class="card" style="padding:14px;border-top:3px solid var(--push)">
+  const fresh = p.restartedAt && ((p.log || []).at(-1)?.liftId ?? null) === (p.restartAfter ?? null);
+  return `${fresh ? `<div class="card" style="padding:10px 14px;border-left:4px solid #2B8A3E;font-size:13px;line-height:1.45"><b>Fresh start · ${shortDate(p.restartedAt)}</b><br><span style="color:var(--sub)">Back to your starting weights. The first week should feel easy — let it.</span></div>` : ""}<div class="card" style="padding:14px;border-top:3px solid var(--push)">
       <div class="lbl" style="margin:0">${plan.schedule === "weekdays" ? (nu.today ? "Today" : `Next · ${nu.when}`) : "Next session"} · ${esc(plan.name)}</div>
       <div class="h2" style="margin:4px 0 2px">${esc(s.name)} ${s.note ? `<span style="font-size:13px;font-weight:500;color:var(--sub);text-transform:none;letter-spacing:0">${esc(s.note)}</span>` : ""}</div>
       <div style="font-size:13px;line-height:1.6;margin:6px 0 12px">${s.items.map(it => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${esc(it.name)}</span><span style="font-family:var(--mono);font-size:12px;color:var(--sub);text-align:right">${esc(progItemTarget(it).replace(/ · .*/, ""))}</span></div>`).join("")}</div>
@@ -2610,7 +2611,8 @@ function progOverviewHTML(){
         <button class="btn" style="background:transparent;border:1px solid var(--line);color:var(--sub)" onclick="App.pfExport()">Share plan file</button>
         <button class="btn" style="background:transparent;border:1px solid var(--line);color:var(--sub)" onclick="App.pfCopyPrompt()">Copy Claude prompt</button>
       </div>
-      <div style="text-align:center;margin-top:10px">${delBtn("pg-reset", "App.progReset()", "remove this plan")}</div>
+      <div style="display:flex;justify-content:center;gap:18px;flex-wrap:wrap;margin-top:10px">${delBtn("pg-restart", "App.progRestart()", "restart from the beginning", "tap again to restart")}${delBtn("pg-reset", "App.progReset()", "remove this plan")}</div>
+      <div style="font-size:11px;color:var(--sub);text-align:center;margin-top:6px;line-height:1.4">Restart puts every exercise back at its starting weight and Upper A next. Your logged workouts stay.</div>
     </div>
     <div class="card" style="padding:12px 14px;font-size:12px;color:var(--sub);line-height:1.5">
       <b style="color:var(--ink)">How it moves:</b> <b>add weight</b> exercises go up by their step when you hit every rep; miss and you repeat, miss twice in a row and the weight drops 10% to rebuild. <b>Rep range</b> exercises go up when every set hits the top of the range. <b>Add a rep</b> exercises add one rep to your weakest set each time you hit them all.
@@ -3736,6 +3738,29 @@ function planInitState(ex, lastW){
   if (t === "reps") return { reps: Array(ex.sets).fill(ex.reps || 1), added: ex.bodyweight ? (ex.weight || 0) : 0 };
   if (t === "double") return { w };
   return {};
+}
+// first weights used in this program (per exercise name): min of the sets for "add weight", max for "rep range"
+function planFirstWeights(prog, lifts){
+  const out = {}, byId = new Map((lifts || []).map(l => [l.id, l]));
+  const log = [...(prog.log || [])].filter(e => !prog.startedAt || e.date >= prog.startedAt).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  for (const e of log) for (const ex of byId.get(e.liftId)?.exercises || []){
+    if (out[ex.name]) continue;
+    const ws = (ex.sets || []).map(s => +s.weight || 0).filter(w => w > 0);
+    if (ws.length) out[ex.name] = { min: Math.min(...ws), max: Math.max(...ws) };
+  }
+  return out;
+}
+// restart a plan from the beginning: every exercise back to its starting weight / reps, first workout next, history kept
+function planRestart(prog, lifts, today){
+  const first = planFirstWeights(prog, lifts), state = {};
+  for (const w of prog.plan.workouts) for (const ex of w.exercises){
+    const k = planExKey(w.id, ex);
+    if (state[k]) continue;                       // shared keys (e.g. pull-ups on both upper days)
+    const t = ex.progression?.type, f = first[ex.name];
+    const start = ex.bodyweight ? ex.weight : ex.weight ?? (f ? (t === "double" ? f.max : f.min) : null);
+    state[k] = planInitState({ ...ex, weight: start }, null);
+  }
+  return { ...prog, state, next: prog.plan.workouts[0].id, live: null, restartedAt: today, restartAfter: (prog.log || []).at(-1)?.liftId ?? null, restarts: [...(prog.restarts || []), today] };
 }
 function planEnsureState(plan, state, lastWeights){
   const st = { ...(state || {}) };
@@ -5849,9 +5874,9 @@ function confirmDel(key){
   setTimeout(()=>{ if(ui.confirmKey===key){ ui.confirmKey=null; render(); } }, 3000);
   return false;
 }
-function delBtn(key, fnCall, label="delete"){
+function delBtn(key, fnCall, label="delete", armedLabel="tap again to delete"){
   const armed = ui.confirmKey===key;
-  return `<button class="del" style="${armed?"color:#fff;background:var(--danger);padding:4px 10px;border-radius:6px":""}" onclick="${fnCall}">${armed?"tap again to delete":label}</button>`;
+  return `<button class="del" style="${armed?"color:#fff;background:var(--danger);padding:4px 10px;border-radius:6px":""}" onclick="${fnCall}">${armed?armedLabel:label}</button>`;
 }
 
 function svgRouteFallback(route){
@@ -6348,6 +6373,13 @@ window.App = {
     data.program.live = null; ui.restEnd = null; save(); toast("Session discarded"); render();
   },
   progSkip(){ const p = progData(); p.next = planAfter(p.plan, planNextUp(p, todayISO()).id); save(); render(); },
+  progRestart(){
+    if (!confirmDel("pg-restart")) return;
+    const p = progData(); if (!p?.plan) return;
+    data.program = planRestart(p, data.lifts, todayISO());
+    ui.restEnd = null; save();
+    toast(`Restarted — ${progWorkout(data.program, data.program.next).name} is next`); render(); window.scrollTo(0, 0);
+  },
   progReset(){
     if (!confirmDel("pg-reset")) return;
     const p = progData();
@@ -7160,6 +7192,16 @@ if (restoredDraft){ ui.draft = restoredDraft; ui.draftRestored = true; }
     if (start) data.settings.streak = streakFromStart(start, todayISO(), data.settings.streak);
   }
   data.settings.streakFixes = [...fixes, "lostAccess2026"];
+  save();
+})();
+// one-time: Landon asked to restart his program from the beginning after being sick + vacation (Dec 2026)
+(function restartAfterBreak(){
+  const p = progData();
+  if (!p?.plan || (p.fixes || []).includes("restartDec2026")) return;
+  if (!/^landon\b/i.test(String(data.crew?.name || "").trim())) return;
+  const ok = todayISO() <= "2026-12-31" && !p.live && !(p.log || []).some(l => l.date >= "2026-12-20");
+  data.program = ok ? planRestart(p, data.lifts, todayISO()) : p;
+  data.program.fixes = [...(p.fixes || []), "restartDec2026"];
   save();
 })();
 touchStreak();

@@ -1338,6 +1338,70 @@ def exercise_cues_show_every_time(pw, url):
         assert "bench press" not in stored(pg).get("exNotes", {})
         assert pg.locator(".cue").count() == 0 and pg.locator(".cueadd").count() >= 1
 
+def _finish_upper_a(pg):
+    for i in range(3): pg.click(f"button[aria-label='Bench Press set {i+1}']")
+    for i in range(3):
+        pg.locator(".card", has_text="Barbell Row").locator("input[inputmode=decimal]").nth(i).fill("100")
+        pg.locator(".card", has_text="Barbell Row").locator("input[inputmode=numeric]").nth(i).fill("12")
+        pg.click(f"button[aria-label='Barbell Row set {i+1}']")
+    pg.click("text=Finish workout"); _close_celebrate(pg)
+
+@test
+def program_restart_from_beginning(pw, url):
+    with app(pw, url, _prog_seed(programEnabled=True)) as pg:
+        _start_program(pg)
+        start_bench = stored(pg)["program"]["state"]["benchH"]["w"]
+        start_row = stored(pg)["program"]["state"]["Barbell Row"]["w"]     # set up from the log's history
+        _finish_upper_a(pg)
+        st = stored(pg)["program"]
+        assert st["state"]["benchH"]["w"] == start_bench + 5 and st["state"]["Barbell Row"]["w"] == 105
+        assert st["next"] != "UA"
+        pg.evaluate("App.progView(null)")
+        pg.click("text=restart from the beginning")
+        assert pg.locator("text=tap again to restart").count() == 1
+        assert stored(pg)["program"]["state"]["benchH"]["w"] == start_bench + 5   # nothing yet
+        pg.click("text=tap again to restart")
+        st = stored(pg)["program"]
+        assert st["state"]["benchH"]["w"] == start_bench
+        assert st["state"]["Barbell Row"]["w"] == (start_row if start_row is not None else 100), (start_row, st["state"]["Barbell Row"])
+        assert st["next"] == "UA" and len(st["log"]) == 1, (st["next"], len(st["log"]))
+        txt = pg.inner_text("#view")
+        assert "Fresh start" in txt and "Start Upper A" in txt, txt[:400]
+        pg.click("text=Start Upper A"); _finish_upper_a(pg); pg.evaluate("App.progView(null)")
+        assert "Fresh start" not in pg.inner_text("#view")
+
+@test
+def landon_program_restarts_once_after_break(pw, url):
+    if _dt.date.today().isoformat() > "2026-12-31": return      # one-time fix window has passed
+    with app(pw, url, _prog_seed(programEnabled=True)) as pg:
+        _start_program(pg)
+        start_bench = stored(pg)["program"]["state"]["benchH"]["w"]
+        _finish_upper_a(pg)
+        # pretend that session was before the break, and this phone belongs to Landon
+        pg.evaluate("""data.program.log.forEach(l => l.date = '2026-11-20');
+          data.program.fixes = (data.program.fixes || []).filter(f => f !== 'restartDec2026');
+          data.crew = { ...(data.crew || {}), name: 'Landon' }; save()""")
+        pg.reload(); pg.evaluate("App.tab('lift')")
+        st = stored(pg)["program"]
+        assert st["state"]["benchH"]["w"] == start_bench and st["next"] == "UA"
+        assert "restartDec2026" in st["fixes"]
+        # one time only: progress after the restart is not wiped by the next open
+        pg.evaluate("data.program.state.benchH.w = 999; save()")
+        pg.reload()
+        assert stored(pg)["program"]["state"]["benchH"]["w"] == 999
+
+@test
+def other_users_program_not_restarted(pw, url):
+    with app(pw, url, _prog_seed(programEnabled=True)) as pg:
+        _start_program(pg)
+        _finish_upper_a(pg)
+        pg.evaluate("""data.program.log.forEach(l => l.date = '2026-11-20');
+          data.program.fixes = (data.program.fixes || []).filter(f => f !== 'restartDec2026');
+          data.crew = { ...(data.crew || {}), name: 'Justin' }; save()""")
+        before = stored(pg)["program"]["state"]["benchH"]["w"]
+        pg.reload()
+        assert stored(pg)["program"]["state"]["benchH"]["w"] == before
+
 # --- tests above this line ---
 
 def main():
