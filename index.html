@@ -198,7 +198,7 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 103;
+const APP_VERSION = 104;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -2386,10 +2386,10 @@ function progData(){
 }
 function progFmtW(w){ return w == null || w === "" ? "?" : String(+w); }
 function progWorkout(p, id){ return p.plan.workouts.find(w => w.id === id) || p.plan.workouts[0]; }
-function progProgLabel(t){ return { linear: "add weight when all reps are hit", double: "rep range, then add weight", reps: "add a rep each session", none: "no automatic progression" }[t] || t; }
+function progProgLabel(t){ return { linear: "add weight when all reps are hit", double: "rep range, then add weight", assist: "rep range, then less assistance", reps: "add a rep each session", none: "no automatic progression" }[t] || t; }
 function progItemTarget(it){
   const t = it.prog.type, w = it.sets[0]?.w;
-  const wTxt = it.bw ? (it.added ? ` with +${it.added} lb` : "") : w == null ? " @ pick a weight" : ` @ ${progFmtW(w)} lb`;
+  const wTxt = it.bw ? (it.added ? ` with +${it.added} lb` : "") : w == null ? " @ pick a weight" : t === "assist" ? ` @ ${progFmtW(w)} lb assist` : ` @ ${progFmtW(w)} lb`;
   if (t === "reps") return `${it.sets.length} sets: ${it.sets.map(s => s.r).join(" · ")} reps${wTxt}`;
   const reps = Array.isArray(it.target) ? `${it.target[0]}–${it.target[1]}` : it.target;
   return `${it.sets.length} × ${reps}${wTxt}${it.note ? ` · ${it.note}` : ""}`;
@@ -2518,7 +2518,7 @@ function progLiveHTML(){
           style="width:44px;height:40px;border-radius:9px;border:2px solid ${s.done ? "#2B8A3E" : "var(--line)"};background:${s.done ? "#2B8A3E" : "transparent"};color:#fff;font-size:20px;font-weight:800;cursor:pointer">${s.done ? "✓" : ""}</button>
         <span style="font-family:var(--mono);font-size:11px;color:var(--sub)">S${si + 1}</span>
         ${noW ? `<span style="font-family:var(--mono);font-size:12px;color:var(--sub)">body wt</span>` :
-          `<input id="pgw-${ii}-${si}" type="number" inputmode="decimal" value="${s.w ?? ""}" placeholder="lb" oninput="App.progSet(${ii},${si},'w',this.value)" style="padding:8px;font-family:var(--mono)">`}
+          `<input id="pgw-${ii}-${si}" type="number" inputmode="decimal" value="${s.w ?? ""}" placeholder="${it.prog.type === "assist" ? "assist" : "lb"}" oninput="App.progSet(${ii},${si},'w',this.value)" style="padding:8px;font-family:var(--mono)">`}
         <span style="text-align:center;color:var(--sub)">×</span>
         <input type="number" inputmode="numeric" value="${s.r}" oninput="App.progSet(${ii},${si},'r',this.value)" style="padding:8px;font-family:var(--mono)">
       </div>`).join("")}
@@ -2559,6 +2559,7 @@ function progStateRows(p){
     let val;
     if (ex.progression.type === "reps") val = `${(st.reps || []).join("·")}${st.added ? ` +${st.added} lb` : ""}`;
     else if (ex.bodyweight) val = "body wt";
+    else if (ex.progression.type === "assist") val = st.w == null ? "set on first set" : `${st.w} lb assist`;
     else val = st.w == null ? "set on first set" : `${st.w} lb${st.fails ? ` <span style="color:#E8590C">· retry</span>` : ""}`;
     rows.push(`<div style="display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid var(--grid);font-size:13px"><span>${esc(ex.name)} <span style="font-family:var(--mono);font-size:11px;color:var(--sub)">${ex.progression.type === "reps" ? "" : `${ex.sets}×${reps}`}</span></span><span style="font-family:var(--mono);white-space:nowrap">${val}</span></div>`);
   }
@@ -2572,11 +2573,13 @@ function progComebackApply(p, today){
 }
 function progComebackRowsHTML(cb){
   const main = cb.rows.filter(r => r.hits !== undefined);
-  const acc = cb.rows.filter(r => !r.reps && r.hits === undefined);
+  const acc = cb.rows.filter(r => !r.reps && !r.assist && r.hits === undefined);
+  const asst = cb.rows.filter(r => r.assist);
   const pull = cb.rows.filter(r => r.reps);
   const line = (a, b) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--grid);font-size:13px"><span>${a}</span><span style="font-family:var(--mono);font-size:12px;text-align:right;white-space:nowrap">${b}</span></div>`;
   return `${main.map(r => line(`<b>${esc(r.name)}</b> <span style="color:var(--sub);font-size:11px">${esc(r.workout || "")}</span><br><span style="font-size:11px;color:var(--sub)">${r.sessions ? `${r.sessions} session${r.sessions>1?"s":""} · ${r.first} → best ${r.best} lb${r.hits ? ` (${r.hits} with every rep)` : ""}` : "not done yet"}</span>`,
       r.start != null ? `start ${r.start}<br><span style="color:var(--sub);font-size:11px">${r.ramp.length ? `→ ${r.ramp.join(" → ")}` : ""}</span>` : "—")).join("")}
+    ${asst.map(r => line(`<b>${esc(r.name)}</b><br><span style="font-size:11px;color:var(--sub)">less assistance = harder</span>`, r.start != null ? `${r.start} lb assist` : "—")).join("")}
     ${pull.map(r => line(`<b>${esc(r.name)}</b><br><span style="font-size:11px;color:var(--sub)">${r.sessions ? `best set ${r.best} rep${r.best>1?"s":""} last time` : "not done yet"}</span>`, `${r.start} per set`)).join("")}
     ${acc.length ? `<div class="lbl" style="margin:10px 0 2px">Accessories · one fewer set the first time</div>` + acc.map(r => line(esc(r.name), r.start != null ? `${r.best} → start ${r.start}` : `<span style="color:var(--sub)">pick on the day</span>`)).join("") : ""}`;
 }
@@ -3655,7 +3658,7 @@ function progWarmup(w){
 }
 // ---- workout plans: one format for the built-in plan, the builder, and files Claude writes ----
 const PLAN_DOWS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const PLAN_PROG_TYPES = ["linear", "double", "reps", "none"];
+const PLAN_PROG_TYPES = ["linear", "double", "assist", "reps", "none"];
 function planDefaultRest(ex){ return ex.main ? 180 : ex.progression?.type === "reps" ? 120 : ex.progression?.type === "none" ? 60 : 90; }
 function planExKey(workoutId, ex){ return ex.key || `${workoutId}:${ex.name}`; }
 function planDowOf(iso){ const [y, m, d] = iso.split("-").map(Number); return PLAN_DOWS[new Date(y, m - 1, d).getDay()]; }
@@ -3774,6 +3777,7 @@ function planInitState(ex, lastW){
   if (t === "linear") return { w, fails: 0, inc: ex.progression.firstIncrement ?? ex.progression.increment };
   if (t === "reps") return { reps: Array(ex.sets).fill(ex.reps || 1), added: ex.bodyweight ? (ex.weight || 0) : 0 };
   if (t === "double") return { w };
+  if (t === "assist") return { w: ex.weight ?? null };
   return {};
 }
 // first weights used in this program (per exercise name): min of the sets for "add weight", max for "rep range"
@@ -3815,6 +3819,11 @@ function planComeback(prog, lifts, today){
       const ramp = ref ? [...new Set([r5(ref * 0.9), ref])].filter(v => v > start) : [];
       state[k] = { w: start, easy: true, ...(ramp.length ? { ramp } : {}) };
       rows.push({ key: k, name: ex.name, sessions: used.length, first: used[0] ?? null, best: ref, start, ramp });
+    } else if (t === "assist"){
+      const used = sess.map(ss => Math.min(...ss.map(x => +x.weight || 0)));
+      const start = used.length ? used[used.length - 1] + 10 : (cur.w ?? ex.weight ?? null);
+      state[k] = { w: start, easy: true };
+      rows.push({ key: k, name: ex.name, sessions: used.length, best: used.length ? used[used.length - 1] : null, start, assist: true });
     } else if (t === "reps"){
       const lastSets = sess.length ? sess[sess.length - 1] : null;
       const top = lastSets ? Math.max(1, ...lastSets.map(x => +x.reps || 0)) : (ex.reps || 1);
@@ -3843,7 +3852,7 @@ function planEnsureState(plan, state, lastWeights){
     const k = planExKey(w.id, ex);
     const cur = st[k];
     const t = ex.progression?.type;
-    const fits = cur && (t === "linear" ? "fails" in cur : t === "reps" ? Array.isArray(cur.reps) : t === "double" ? "w" in cur : true);
+    const fits = cur && (t === "linear" ? "fails" in cur : t === "reps" ? Array.isArray(cur.reps) : t === "double" || t === "assist" ? "w" in cur : true);
     if (!fits) st[k] = planInitState(ex, lastWeights?.[ex.name]);
   }
   return st;
@@ -3925,7 +3934,25 @@ function planApply(item, st){
       : { ...progNextAcc({ w: used }, allDone ? reps : [0], item.target[0], item.target[1], item.prog.increment), ...(rampLeft.length ? { ramp: rampLeft } : {}) };
     return { next: nx, change: !item.bw && nx.w != null && used != null && nx.w > used ? `✓ ${item.name} → ${nx.w} lb next time` : null };
   }
+  if (t === "assist"){
+    if (!done.length) return { next: { ...st }, change: null };
+    const used = Math.max(0, Math.min(...done.map(s => +s.w || 0)));
+    const top = done.length === item.sets.length && reps.every(r => r >= item.target[1]);
+    const nx = { w: top ? Math.max(0, used - item.prog.increment) : used };
+    const change = top ? (nx.w === 0 ? `✓ ${item.name}: no assistance next time — that's a real pull-up` : `✓ ${item.name}: ${used} → ${nx.w} lb assist next time`) : null;
+    return { next: nx, change };
+  }
   return { next: { ...st }, change: null };
+}
+// counterweight-assisted pull-up: the number is help from the machine, so progress = less of it
+function planAssistedPull(){ return { name: "Assisted Pull-Up", key: "apull", sets: 3, repRange: [6, 10], weight: null, note: "counterweight = help; less is harder", progression: { type: "assist", increment: 10 } }; }
+function planAssistStart(bw){ const b = +bw > 0 ? +bw : 190; return Math.min(110, Math.max(40, Math.round(b * 0.4 / 10) * 10)); }
+function planUseAssistedPull(p, bw){
+  const ex = planAssistedPull();
+  let hit = false;
+  for (const W of p.plan.workouts) W.exercises = W.exercises.map(e => (e.key === "pull" || e.name === "Pull-Up") && e.progression?.type === "reps" ? (hit = true, { ...ex }) : e);
+  if (hit) p.state = { ...p.state, apull: { w: planAssistStart(bw), easy: true } };
+  return hit;
 }
 // one-time fixes to saved built-in plans (log, rotation and weights are never touched)
 function planApplyFixes(p){
@@ -7290,6 +7317,17 @@ if (restoredDraft){ ui.draft = restoredDraft; ui.draftRestored = true; }
   const ok = todayISO() <= "2027-01-15" && !p.live && !(p.log || []).some(l => l.date >= "2026-12-20");
   data.program = ok ? progComebackApply(p, todayISO()) : p;
   data.program.fixes = [...(p.fixes || []), "restartDec2026", "comebackDec2026"];
+  save();
+})();
+// one-time: Landon swapped bodyweight pull-ups for counterweight-assisted pull-ups (Dec 2026)
+(function assistedPullSwap(){
+  const p = progData();
+  if (!p?.plan || p.live || (p.fixes || []).includes("assistPull")) return;
+  if (!/^landon\b/i.test(String(data.crew?.name || "").trim())) return;
+  if (planUseAssistedPull(p, bwOn(data.weights, todayISO()))){
+    if (p.comeback?.rows) p.comeback.rows = p.comeback.rows.map(r => r.key === "pull" ? { key: "apull", name: "Assisted Pull-Up", assist: true, start: p.state.apull.w } : r);
+  }
+  p.fixes = [...(p.fixes || []), "assistPull"];
   save();
 })();
 touchStreak();

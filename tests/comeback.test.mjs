@@ -80,3 +80,35 @@ test("comeback keeps history, form cues are outside the program", () => {
   const c = C.planComeback(p, lifts, "2026-12-23");
   assert.equal(c.log, undefined);   // only state/next are returned; caller merges into the program
 });
+
+test("assisted pull-ups: start easy from bodyweight, less assistance at the top of the range", () => {
+  const p = program();
+  assert.equal(C.planUseAssistedPull(p, 192), true);
+  for (const id of ["UA", "UB"]) {
+    const names = p.plan.workouts.find(w => w.id === id).exercises.map(e => e.name);
+    assert.ok(names.includes("Assisted Pull-Up") && !names.includes("Pull-Up"));
+    assert.ok(names.includes("Pull-Up Negative"));
+  }
+  assert.deepEqual(p.state.apull, { w: 80, easy: true });
+  assert.equal(C.planAssistStart(null), 80);
+  const s = C.planSession(p.plan, p.state, "UA");
+  const it = s.items.find(i => i.name === "Assisted Pull-Up");
+  assert.equal(it.sets.length, 2);                       // easy first time
+  assert.equal(it.sets[0].w, 80);
+  // in range but not the top → same assistance
+  it.sets.forEach(x => { x.done = true; x.r = 8; });
+  let r = C.planApply(it, p.state.apull);
+  assert.equal(r.next.w, 80); assert.ok(!r.next.easy);
+  // top of range on every set → 10 lb less help
+  it.sets.forEach(x => { x.r = 10; });
+  r = C.planApply(it, r.next);
+  assert.equal(r.next.w, 70);
+  assert.match(r.change, /80 → 70 lb assist/);
+  // typed a different assistance → that's what counts
+  it.sets.forEach(x => { x.w = 50; });
+  r = C.planApply(it, r.next);
+  assert.equal(r.next.w, 40);
+  // never below zero
+  it.sets.forEach(x => { x.w = 5; });
+  assert.equal(C.planApply(it, r.next).next.w, 0);
+});

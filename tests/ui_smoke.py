@@ -1435,6 +1435,34 @@ def comeback_after_time_off_from_banner(pw, url):
         row = pg.locator(".card", has_text="Barbell Row")
         assert row.locator("button[aria-label^='Barbell Row set']").count() == 2   # one fewer set first time
 
+@test
+def landon_pullups_become_assisted(pw, url):
+    with app(pw, url, _prog_seed(programEnabled=True)) as pg:
+        _start_program(pg)
+        pg.evaluate("App.progAbandon(); App.progAbandon()")
+        pg.evaluate("""data.program.fixes = (data.program.fixes || []).filter(f => f !== 'assistPull');
+          data.weights = [{ date: '2026-12-01', lbs: 188 }];
+          data.exNotes = { 'pull-up': 'Shoulder blades down first' };
+          data.crew = { ...(data.crew || {}), name: 'Landon' }; save()""")
+        pg.reload(); pg.evaluate("App.tab('lift')")
+        st = stored(pg)
+        assert st["program"]["state"]["apull"]["w"] == 80
+        assert "assistPull" in st["program"]["fixes"]
+        assert st["exNotes"] == {"pull-up": "Shoulder blades down first"}
+        assert "Assisted Pull-Up" in pg.inner_text("#view")
+        pg.click("text=Start Upper A")
+        card = pg.locator(".card", has=pg.locator("button[aria-label='Assisted Pull-Up set 1']"))
+        assert "80 lb assist" in card.inner_text()
+        assert card.locator("button[aria-label^='Assisted Pull-Up set']").count() == 2
+        assert card.locator("input[placeholder=assist]").count() == 2
+        for i in range(2):
+            card.locator("input[inputmode=numeric]").nth(i).fill("10")
+            pg.click(f"button[aria-label='Assisted Pull-Up set {i+1}']")
+        pg.click("text=Finish workout"); _close_celebrate(pg)
+        assert stored(pg)["program"]["state"]["apull"]["w"] == 70
+        lift = stored(pg)["lifts"][-1]
+        assert any(e["name"] == "Assisted Pull-Up" for e in lift["exercises"])
+
 # --- tests above this line ---
 
 def main():
