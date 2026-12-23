@@ -198,7 +198,7 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 102;
+const APP_VERSION = 103;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -2564,6 +2564,36 @@ function progStateRows(p){
   }
   return rows.join("");
 }
+// ---------- comeback after time off ----------
+function progComebackApply(p, today){
+  const c = planComeback(p, data.lifts, today);
+  return { ...p, state: c.state, next: c.next, live: null, restartedAt: today, restartAfter: (p.log || []).at(-1)?.liftId ?? null,
+    comeback: { date: today, sessions: c.sessions, daysOff: c.daysOff, lastDate: c.lastDate, rows: c.rows } };
+}
+function progComebackRowsHTML(cb){
+  const main = cb.rows.filter(r => r.hits !== undefined);
+  const acc = cb.rows.filter(r => !r.reps && r.hits === undefined);
+  const pull = cb.rows.filter(r => r.reps);
+  const line = (a, b) => `<div style="display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px solid var(--grid);font-size:13px"><span>${a}</span><span style="font-family:var(--mono);font-size:12px;text-align:right;white-space:nowrap">${b}</span></div>`;
+  return `${main.map(r => line(`<b>${esc(r.name)}</b> <span style="color:var(--sub);font-size:11px">${esc(r.workout || "")}</span><br><span style="font-size:11px;color:var(--sub)">${r.sessions ? `${r.sessions} session${r.sessions>1?"s":""} · ${r.first} → best ${r.best} lb${r.hits ? ` (${r.hits} with every rep)` : ""}` : "not done yet"}</span>`,
+      r.start != null ? `start ${r.start}<br><span style="color:var(--sub);font-size:11px">${r.ramp.length ? `→ ${r.ramp.join(" → ")}` : ""}</span>` : "—")).join("")}
+    ${pull.map(r => line(`<b>${esc(r.name)}</b><br><span style="font-size:11px;color:var(--sub)">${r.sessions ? `best set ${r.best} rep${r.best>1?"s":""} last time` : "not done yet"}</span>`, `${r.start} per set`)).join("")}
+    ${acc.length ? `<div class="lbl" style="margin:10px 0 2px">Accessories · one fewer set the first time</div>` + acc.map(r => line(esc(r.name), r.start != null ? `${r.best} → start ${r.start}` : `<span style="color:var(--sub)">pick on the day</span>`)).join("") : ""}`;
+}
+function progComebackHTML(){
+  const p = data.program, today = todayISO();
+  const applied = p.comeback && p.comeback.date === today && !p.live;
+  const cb = applied ? p.comeback : (() => { const c = planComeback(p, data.lifts, today); return { sessions: c.sessions, daysOff: c.daysOff, lastDate: c.lastDate, rows: c.rows }; })();
+  return `<button class="linkbtn" style="font-size:13px;padding:0 0 8px" onclick="App.progView(null)">‹ back</button>
+  <div class="card" style="border-left:4px solid #2B8A3E">
+    <div class="lbl" style="margin-bottom:6px">Your last block</div>
+    <div style="font-size:13px;line-height:1.5">${cb.sessions} program workout${cb.sessions===1?"":"s"}${cb.lastDate ? `, last one ${shortDate(cb.lastDate)}` : ""}${cb.daysOff != null ? ` · <b>${cb.daysOff} days off</b>` : ""}.</div>
+    <div style="font-size:12px;color:var(--sub);margin-top:6px;line-height:1.45">Comeback: every lift starts at about <b>75%</b> of your best completed weight so the first workout is easy, then jumps back in a few big steps (≈85% → 93% → 100%) before normal +5 progress resumes. Accessories start at 75% of your last weight with one fewer set the first time. Your history and form cues stay as they are.</div>
+  </div>
+  <div class="card"><div class="lbl" style="margin-bottom:4px">Starting points</div>${progComebackRowsHTML(cb)}</div>
+  ${applied ? `<div style="text-align:center;font-size:13px;color:#2B8A3E;font-weight:700;margin:6px 0 14px">✓ Comeback plan is set — Upper A is next</div>`
+    : `<button class="btn ink" onclick="App.progComeback()">Start comeback plan</button>`}`;
+}
 function progOverviewHTML(){
   const p = data.program, plan = p.plan;
   const nu = planNextUp(p, todayISO());
@@ -2574,7 +2604,13 @@ function progOverviewHTML(){
   const others = plan.workouts.filter(w => w.id !== s.id);
   const lastEntry = last ? data.lifts.find(l => l.id === last.liftId) : null;
   const fresh = p.restartedAt && ((p.log || []).at(-1)?.liftId ?? null) === (p.restartAfter ?? null);
-  return `${fresh ? `<div class="card" style="padding:10px 14px;border-left:4px solid #2B8A3E;font-size:13px;line-height:1.45"><b>Fresh start · ${shortDate(p.restartedAt)}</b><br><span style="color:var(--sub)">Back to your starting weights. The first week should feel easy — let it.</span></div>` : ""}<div class="card" style="padding:14px;border-top:3px solid var(--push)">
+  const lastDone = (p.log || []).at(-1)?.date;
+  const away = !fresh && lastDone ? progDaysBetween(lastDone, todayISO()) : 0;
+  const banner = fresh && p.comeback && p.comeback.date === p.restartedAt
+    ? `<div class="card" style="padding:10px 14px;border-left:4px solid #2B8A3E;font-size:13px;line-height:1.45"><b>Comeback plan · ${shortDate(p.restartedAt)}</b><br><span style="color:var(--sub)">Starting at ~75% after ${p.comeback.daysOff ?? "some"} days off, ramping back over the next few sessions. Stop every set with 3–4 reps left this week.</span> <button class="linkbtn" style="font-size:12px;padding:0" onclick="App.progView('comeback')">see the numbers ›</button></div>`
+    : fresh ? `<div class="card" style="padding:10px 14px;border-left:4px solid #2B8A3E;font-size:13px;line-height:1.45"><b>Fresh start · ${shortDate(p.restartedAt)}</b><br><span style="color:var(--sub)">Back to your starting weights. The first week should feel easy — let it.</span></div>`
+    : away >= 14 ? `<div class="card" style="padding:10px 14px;border-left:4px solid #FFB020;font-size:13px;line-height:1.45"><b>${away} days since your last workout</b><br><span style="color:var(--sub)">Ease back in: start lighter and ramp up so the first week doesn't wreck you.</span> <button class="linkbtn" style="font-size:12px;padding:0" onclick="App.progView('comeback')">comeback plan ›</button></div>` : "";
+  return `${banner}<div class="card" style="padding:14px;border-top:3px solid var(--push)">
       <div class="lbl" style="margin:0">${plan.schedule === "weekdays" ? (nu.today ? "Today" : `Next · ${nu.when}`) : "Next session"} · ${esc(plan.name)}</div>
       <div class="h2" style="margin:4px 0 2px">${esc(s.name)} ${s.note ? `<span style="font-size:13px;font-weight:500;color:var(--sub);text-transform:none;letter-spacing:0">${esc(s.note)}</span>` : ""}</div>
       <div style="font-size:13px;line-height:1.6;margin:6px 0 12px">${s.items.map(it => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${esc(it.name)}</span><span style="font-family:var(--mono);font-size:12px;color:var(--sub);text-align:right">${esc(progItemTarget(it).replace(/ · .*/, ""))}</span></div>`).join("")}</div>
@@ -2611,7 +2647,7 @@ function progOverviewHTML(){
         <button class="btn" style="background:transparent;border:1px solid var(--line);color:var(--sub)" onclick="App.pfExport()">Share plan file</button>
         <button class="btn" style="background:transparent;border:1px solid var(--line);color:var(--sub)" onclick="App.pfCopyPrompt()">Copy Claude prompt</button>
       </div>
-      <div style="display:flex;justify-content:center;gap:18px;flex-wrap:wrap;margin-top:10px">${delBtn("pg-restart", "App.progRestart()", "restart from the beginning", "tap again to restart")}${delBtn("pg-reset", "App.progReset()", "remove this plan")}</div>
+      <div style="display:flex;justify-content:center;gap:18px;flex-wrap:wrap;margin-top:10px"><button class="del" onclick="App.progView('comeback')">comeback after time off</button>${delBtn("pg-restart", "App.progRestart()", "restart from the beginning", "tap again to restart")}${delBtn("pg-reset", "App.progReset()", "remove this plan")}</div>
       <div style="font-size:11px;color:var(--sub);text-align:center;margin-top:6px;line-height:1.4">Restart puts every exercise back at its starting weight and Upper A next. Your logged workouts stay.</div>
     </div>
     <div class="card" style="padding:12px 14px;font-size:12px;color:var(--sub);line-height:1.5">
@@ -3166,6 +3202,7 @@ function renderProgram(){
   if (ui.progView === "setup") return progSetupHTML();
   if (!p?.plan) return progChooseHTML();
   if (p.live) return progLiveHTML();
+  if (ui.progView === "comeback") return progComebackHTML();
   return progOverviewHTML();
 }
 // beep when rest is up (audio is unlocked by the checkbox tap that started the rest)
@@ -3750,6 +3787,44 @@ function planFirstWeights(prog, lifts){
   }
   return out;
 }
+// comeback after time off: read the last block, start every lift well below where it left off, ramp back fast
+function planComeback(prog, lifts, today){
+  const r5 = (x, min = 5) => Math.max(min, Math.round(x / 5) * 5);
+  const mine = (lifts || []).filter(l => l.program && (!prog.startedAt || l.date >= prog.startedAt)).sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+  const exIn = (l, name) => (l.exercises || []).find(e => e.name === name);
+  const last = mine.length ? mine[mine.length - 1].date : null;
+  const state = {}, rows = [];
+  for (const W of prog.plan.workouts) for (const ex of W.exercises){
+    const k = planExKey(W.id, ex);
+    if (state[k]) continue;
+    const t = ex.progression?.type, cur = prog.state?.[k] || {};
+    const shared = prog.plan.workouts.filter(w => w.exercises.some(e => planExKey(w.id, e) === k)).map(w => w.id);
+    const sess = mine.filter(l => (t === "linear" ? l.program === W.id : shared.includes(l.program)) && exIn(l, ex.name)).map(l => exIn(l, ex.name).sets || []);
+    if (t === "linear"){
+      const tries = sess.map(ss => { const ws = ss.map(x => +x.weight || 0); return { w: ws.length ? Math.min(...ws) : 0, hit: ss.length >= ex.sets && ss.every(x => (+x.reps || 0) >= ex.reps) }; }).filter(x => x.w > 0);
+      const hits = tries.filter(x => x.hit).map(x => x.w);
+      const best = hits.length ? Math.max(...hits) : tries.length ? r5(Math.max(...tries.map(x => x.w)) * 0.9, 45) : (ex.weight ?? cur.w ?? null);
+      const start = best ? r5(best * 0.75, ex.main ? 45 : 5) : null;
+      const ramp = best ? [...new Set([r5(best * 0.85), r5(best * 0.93), best])].filter(v => v > start) : [];
+      state[k] = { w: start, fails: 0, inc: ex.progression.increment, ...(ramp.length ? { ramp } : {}) };
+      rows.push({ key: k, name: ex.name, workout: W.name, sessions: tries.length, first: tries[0]?.w ?? null, best, start, ramp, hits: hits.length });
+    } else if (t === "double"){
+      const used = sess.map(ss => Math.max(0, ...ss.map(x => +x.weight || 0))).filter(w => w > 0);
+      const ref = ex.bodyweight ? null : used.length ? used[used.length - 1] : (cur.w ?? null);
+      const start = ref ? r5(ref * 0.75) : null;
+      const ramp = ref ? [...new Set([r5(ref * 0.9), ref])].filter(v => v > start) : [];
+      state[k] = { w: start, easy: true, ...(ramp.length ? { ramp } : {}) };
+      rows.push({ key: k, name: ex.name, sessions: used.length, first: used[0] ?? null, best: ref, start, ramp });
+    } else if (t === "reps"){
+      const lastSets = sess.length ? sess[sess.length - 1] : null;
+      const top = lastSets ? Math.max(1, ...lastSets.map(x => +x.reps || 0)) : (ex.reps || 1);
+      const per = Math.max(1, top - 1);
+      state[k] = { reps: Array(ex.sets).fill(per), added: 0 };
+      rows.push({ key: k, name: ex.name, sessions: sess.length, best: top, start: per, reps: true });
+    } else state[k] = { ...cur };
+  }
+  return { rows, state, sessions: mine.length, daysOff: last ? progDaysBetween(last, today) : null, lastDate: last, next: prog.plan.workouts[0].id };
+}
 // restart a plan from the beginning: every exercise back to its starting weight / reps, first workout next, history kept
 function planRestart(prog, lifts, today){
   const first = planFirstWeights(prog, lifts), state = {};
@@ -3804,7 +3879,8 @@ function planSession(plan, state, workoutId){
     if (t === "reps") sets = st.reps.map(r => ({ w: st.added || 0, r, done: false }));
     else {
       const w = ex.bodyweight ? 0 : (t === "none" ? ex.weight : st.w) ?? null;
-      sets = Array.from({ length: ex.sets }, () => ({ w, r: ex.repRange ? ex.repRange[0] : ex.reps, done: false }));
+      const n = st.easy && !ex.main ? Math.max(2, ex.sets - 1) : ex.sets;
+      sets = Array.from({ length: n }, () => ({ w, r: ex.repRange ? ex.repRange[0] : ex.reps, done: false }));
     }
     return { key, name: ex.name, main: !!ex.main, bw: !!ex.bodyweight, note: ex.note || "", prog: ex.progression, target, rest: ex.rest || planDefaultRest(ex), added: t === "reps" ? (st.added || 0) : 0, sets };
   });
@@ -3821,10 +3897,13 @@ function planApply(item, st){
     if (cur.inc == null) cur.inc = item.prog.firstIncrement ?? item.prog.increment;
     const ok = done.length === item.sets.length && reps.every(r => r >= item.target);
     let nx;
-    if (ok) nx = { ...cur, w: cur.w + cur.inc, fails: 0 };
+    delete cur.easy;
+    const rampLeft = (cur.ramp || []).filter(v => v > cur.w);
+    if (ok && rampLeft.length) nx = { ...cur, w: rampLeft[0], ramp: rampLeft.slice(1), fails: 0 };
+    else if (ok){ nx = { ...cur, w: cur.w + cur.inc, fails: 0 }; delete nx.ramp; }
     else if ((cur.fails || 0) + 1 >= (item.prog.missesBeforeDeload || 2)){
       const dl = cur.w * (1 - (item.prog.deloadPercent ?? 10) / 100);
-      nx = { ...cur, w: Math.max(0, Math.round(dl / 5) * 5), fails: 0, inc: item.prog.increment };
+      nx = { ...cur, w: Math.max(0, Math.round(dl / 5) * 5), fails: 0, inc: item.prog.increment }; delete nx.ramp;
     } else nx = { ...cur, fails: (cur.fails || 0) + 1, inc: item.prog.increment };
     const change = nx.w > cur.w ? `✓ ${item.name} ${cur.w} → ${nx.w} lb next time`
       : nx.w < cur.w ? `${item.name}: ${item.prog.missesBeforeDeload || 2} misses in a row — reset to ${nx.w} lb to rebuild`
@@ -3839,7 +3918,11 @@ function planApply(item, st){
   if (t === "double"){
     if (!done.length) return { next: { ...st }, change: null };
     const used = item.bw ? 0 : Math.max(...done.map(s => +s.w || 0)) || null;
-    const nx = progNextAcc({ w: used }, reps.filter((r, i) => item.sets[i].done).length === item.sets.length ? reps : [0], item.target[0], item.target[1], item.prog.increment);
+    const allDone = done.length === item.sets.length;
+    const rampLeft = (st.ramp || []).filter(v => used != null && v > used);
+    const nx = allDone && rampLeft.length && reps.every(r => r >= item.target[0])
+      ? { w: rampLeft[0], ...(rampLeft.length > 1 ? { ramp: rampLeft.slice(1) } : {}) }
+      : { ...progNextAcc({ w: used }, allDone ? reps : [0], item.target[0], item.target[1], item.prog.increment), ...(rampLeft.length ? { ramp: rampLeft } : {}) };
     return { next: nx, change: !item.bw && nx.w != null && used != null && nx.w > used ? `✓ ${item.name} → ${nx.w} lb next time` : null };
   }
   return { next: { ...st }, change: null };
@@ -6373,6 +6456,11 @@ window.App = {
     data.program.live = null; ui.restEnd = null; save(); toast("Session discarded"); render();
   },
   progSkip(){ const p = progData(); p.next = planAfter(p.plan, planNextUp(p, todayISO()).id); save(); render(); },
+  progComeback(){
+    const p = progData(); if (!p?.plan) return;
+    data.program = progComebackApply(p, todayISO());
+    ui.restEnd = null; ui.progView = null; save(); toast("Comeback plan set — Upper A is next"); render(); window.scrollTo(0, 0);
+  },
   progRestart(){
     if (!confirmDel("pg-restart")) return;
     const p = progData(); if (!p?.plan) return;
@@ -7195,13 +7283,13 @@ if (restoredDraft){ ui.draft = restoredDraft; ui.draftRestored = true; }
   save();
 })();
 // one-time: Landon asked to restart his program from the beginning after being sick + vacation (Dec 2026)
-(function restartAfterBreak(){
+(function comebackAfterBreak(){
   const p = progData();
-  if (!p?.plan || (p.fixes || []).includes("restartDec2026")) return;
+  if (!p?.plan || (p.fixes || []).includes("comebackDec2026")) return;
   if (!/^landon\b/i.test(String(data.crew?.name || "").trim())) return;
-  const ok = todayISO() <= "2026-12-31" && !p.live && !(p.log || []).some(l => l.date >= "2026-12-20");
-  data.program = ok ? planRestart(p, data.lifts, todayISO()) : p;
-  data.program.fixes = [...(p.fixes || []), "restartDec2026"];
+  const ok = todayISO() <= "2027-01-15" && !p.live && !(p.log || []).some(l => l.date >= "2026-12-20");
+  data.program = ok ? progComebackApply(p, todayISO()) : p;
+  data.program.fixes = [...(p.fixes || []), "restartDec2026", "comebackDec2026"];
   save();
 })();
 touchStreak();

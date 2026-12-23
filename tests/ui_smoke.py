@@ -1372,19 +1372,27 @@ def program_restart_from_beginning(pw, url):
 
 @test
 def landon_program_restarts_once_after_break(pw, url):
-    if _dt.date.today().isoformat() > "2026-12-31": return      # one-time fix window has passed
+    if _dt.date.today().isoformat() > "2027-01-15": return      # one-time fix window has passed
     with app(pw, url, _prog_seed(programEnabled=True)) as pg:
         _start_program(pg)
         start_bench = stored(pg)["program"]["state"]["benchH"]["w"]
         _finish_upper_a(pg)
         # pretend that session was before the break, and this phone belongs to Landon
         pg.evaluate("""data.program.log.forEach(l => l.date = '2026-11-20');
-          data.program.fixes = (data.program.fixes || []).filter(f => f !== 'restartDec2026');
+          data.lifts.forEach(l => { if (l.program) l.date = '2026-11-20'; });
+          data.program.startedAt = '2026-11-01';
+          data.program.fixes = (data.program.fixes || []).filter(f => f !== 'restartDec2026' && f !== 'comebackDec2026');
+          data.exNotes = { 'bench press': 'Shoulder blades back' };
           data.crew = { ...(data.crew || {}), name: 'Landon' }; save()""")
         pg.reload(); pg.evaluate("App.tab('lift')")
         st = stored(pg)["program"]
-        assert st["state"]["benchH"]["w"] == start_bench and st["next"] == "UA"
-        assert "restartDec2026" in st["fixes"]
+        assert st["state"]["benchH"]["w"] == max(45, round(start_bench * 0.75 / 5) * 5), st["state"]["benchH"]
+        assert st["state"]["benchH"]["ramp"][-1] == start_bench and st["next"] == "UA"
+        assert st["comeback"]["sessions"] == 1 and "comebackDec2026" in st["fixes"]
+        assert stored(pg)["exNotes"] == {"bench press": "Shoulder blades back"}      # cues untouched
+        assert "Comeback plan" in pg.inner_text("#view")
+        pg.click("text=see the numbers"); assert "your last block" in pg.inner_text("#view").lower()
+        assert "Comeback plan is set" in pg.inner_text("#view")
         # one time only: progress after the restart is not wiped by the next open
         pg.evaluate("data.program.state.benchH.w = 999; save()")
         pg.reload()
@@ -1396,11 +1404,36 @@ def other_users_program_not_restarted(pw, url):
         _start_program(pg)
         _finish_upper_a(pg)
         pg.evaluate("""data.program.log.forEach(l => l.date = '2026-11-20');
-          data.program.fixes = (data.program.fixes || []).filter(f => f !== 'restartDec2026');
+          data.program.fixes = (data.program.fixes || []).filter(f => f !== 'restartDec2026' && f !== 'comebackDec2026');
           data.crew = { ...(data.crew || {}), name: 'Justin' }; save()""")
         before = stored(pg)["program"]["state"]["benchH"]["w"]
         pg.reload()
         assert stored(pg)["program"]["state"]["benchH"]["w"] == before
+
+@test
+def comeback_after_time_off_from_banner(pw, url):
+    with app(pw, url, _prog_seed(programEnabled=True)) as pg:
+        _start_program(pg)
+        start_bench = stored(pg)["program"]["state"]["benchH"]["w"]
+        _finish_upper_a(pg)
+        pg.evaluate("""const old = '2026-11-20';
+          data.program.log.forEach(l => l.date = old); data.lifts.forEach(l => { if (l.program) l.date = old; });
+          data.program.startedAt = '2026-11-01';
+          data.exNotes = { 'squat': 'Brace, knees out' }; save(); App.progView(null)""")
+        assert "days since your last workout" in pg.inner_text("#view")
+        pg.click("text=comeback plan ›")
+        v = pg.inner_text("#view")
+        assert "your last block" in v.lower() and "1 program workout" in v, v[:600]
+        pg.click("text=Start comeback plan")
+        st = stored(pg)
+        b = st["program"]["state"]["benchH"]
+        assert b["w"] == max(45, round(start_bench * 0.75 / 5) * 5) and b["ramp"][-1] == start_bench
+        assert st["program"]["state"]["Barbell Row"]["easy"] is True
+        assert st["exNotes"] == {"squat": "Brace, knees out"}
+        assert len(st["program"]["log"]) == 1
+        pg.click("text=Start Upper A")
+        row = pg.locator(".card", has_text="Barbell Row")
+        assert row.locator("button[aria-label^='Barbell Row set']").count() == 2   # one fewer set first time
 
 # --- tests above this line ---
 
