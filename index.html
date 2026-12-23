@@ -198,7 +198,7 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 104;
+const APP_VERSION = 105;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -3945,7 +3945,7 @@ function planApply(item, st){
   return { next: { ...st }, change: null };
 }
 // counterweight-assisted pull-up: the number is help from the machine, so progress = less of it
-function planAssistedPull(){ return { name: "Assisted Pull-Up", key: "apull", sets: 3, repRange: [6, 10], weight: null, note: "counterweight = help; less is harder", progression: { type: "assist", increment: 10 } }; }
+function planAssistedPull(){ return { name: "Assisted Pull-Up", key: "apull", sets: 4, repRange: [6, 10], weight: null, note: "counterweight = help; less is harder", progression: { type: "assist", increment: 10 } }; }
 function planAssistStart(bw){ const b = +bw > 0 ? +bw : 190; return Math.min(110, Math.max(40, Math.round(b * 0.4 / 10) * 10)); }
 function planUseAssistedPull(p, bw){
   const ex = planAssistedPull();
@@ -3953,6 +3953,17 @@ function planUseAssistedPull(p, bw){
   for (const W of p.plan.workouts) W.exercises = W.exercises.map(e => (e.key === "pull" || e.name === "Pull-Up") && e.progression?.type === "reps" ? (hit = true, { ...ex }) : e);
   if (hit) p.state = { ...p.state, apull: { w: planAssistStart(bw), easy: true } };
   return hit;
+}
+// drop pull-up negatives and give the assisted pull-ups a 4th set instead
+function planDropNegatives(p){
+  let changed = false;
+  for (const W of p.plan.workouts){
+    const n = W.exercises.length;
+    W.exercises = W.exercises.filter(e => !(e.key === "neg" || e.name === "Pull-Up Negative"));
+    if (W.exercises.length !== n) changed = true;
+    for (const e of W.exercises) if (e.key === "apull" && e.sets < 4){ e.sets = 4; changed = true; }
+  }
+  return changed;
 }
 // one-time fixes to saved built-in plans (log, rotation and weights are never touched)
 function planApplyFixes(p){
@@ -7328,6 +7339,14 @@ if (restoredDraft){ ui.draft = restoredDraft; ui.draftRestored = true; }
     if (p.comeback?.rows) p.comeback.rows = p.comeback.rows.map(r => r.key === "pull" ? { key: "apull", name: "Assisted Pull-Up", assist: true, start: p.state.apull.w } : r);
   }
   p.fixes = [...(p.fixes || []), "assistPull"];
+  save();
+})();
+(function dropNegatives(){
+  const p = progData();
+  if (!p?.plan || p.live || (p.fixes || []).includes("dropNeg")) return;
+  if (!/^landon\b/i.test(String(data.crew?.name || "").trim())) return;
+  planDropNegatives(p);
+  p.fixes = [...(p.fixes || []), "dropNeg"];
   save();
 })();
 touchStreak();

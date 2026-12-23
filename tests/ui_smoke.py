@@ -1440,7 +1440,7 @@ def landon_pullups_become_assisted(pw, url):
     with app(pw, url, _prog_seed(programEnabled=True)) as pg:
         _start_program(pg)
         pg.evaluate("App.progAbandon(); App.progAbandon()")
-        pg.evaluate("""data.program.fixes = (data.program.fixes || []).filter(f => f !== 'assistPull');
+        pg.evaluate("""data.program.fixes = (data.program.fixes || []).filter(f => f !== 'assistPull' && f !== 'dropNeg');
           data.weights = [{ date: '2026-12-01', lbs: 188 }];
           data.exNotes = { 'pull-up': 'Shoulder blades down first' };
           data.crew = { ...(data.crew || {}), name: 'Landon' }; save()""")
@@ -1453,9 +1453,10 @@ def landon_pullups_become_assisted(pw, url):
         pg.click("text=Start Upper A")
         card = pg.locator(".card", has=pg.locator("button[aria-label='Assisted Pull-Up set 1']"))
         assert "80 lb assist" in card.inner_text()
-        assert card.locator("button[aria-label^='Assisted Pull-Up set']").count() == 2
-        assert card.locator("input[placeholder=assist]").count() == 2
-        for i in range(2):
+        assert card.locator("button[aria-label^='Assisted Pull-Up set']").count() == 3
+        assert card.locator("input[placeholder=assist]").count() == 3
+        assert pg.locator("button[aria-label^='Pull-Up Negative set']").count() == 0
+        for i in range(3):
             card.locator("input[inputmode=numeric]").nth(i).fill("10")
             pg.click(f"button[aria-label='Assisted Pull-Up set {i+1}']")
         pg.click("text=Finish workout"); _close_celebrate(pg)

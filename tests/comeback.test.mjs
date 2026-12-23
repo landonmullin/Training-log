@@ -87,13 +87,12 @@ test("assisted pull-ups: start easy from bodyweight, less assistance at the top 
   for (const id of ["UA", "UB"]) {
     const names = p.plan.workouts.find(w => w.id === id).exercises.map(e => e.name);
     assert.ok(names.includes("Assisted Pull-Up") && !names.includes("Pull-Up"));
-    assert.ok(names.includes("Pull-Up Negative"));
   }
   assert.deepEqual(p.state.apull, { w: 80, easy: true });
   assert.equal(C.planAssistStart(null), 80);
   const s = C.planSession(p.plan, p.state, "UA");
   const it = s.items.find(i => i.name === "Assisted Pull-Up");
-  assert.equal(it.sets.length, 2);                       // easy first time
+  assert.equal(it.sets.length, 3);                       // 4 sets, one fewer the first time
   assert.equal(it.sets[0].w, 80);
   // in range but not the top → same assistance
   it.sets.forEach(x => { x.done = true; x.r = 8; });
@@ -111,4 +110,16 @@ test("assisted pull-ups: start easy from bodyweight, less assistance at the top 
   // never below zero
   it.sets.forEach(x => { x.w = 5; });
   assert.equal(C.planApply(it, r.next).next.w, 0);
+});
+
+test("negatives removed, assisted pull-ups get a 4th set", () => {
+  const p = program();
+  C.planUseAssistedPull(p, 190);
+  p.plan.workouts.find(w => w.id === "UA").exercises.find(e => e.key === "apull").sets = 3;   // as saved by v104
+  assert.equal(C.planDropNegatives(p), true);
+  for (const w of p.plan.workouts){
+    assert.ok(!w.exercises.some(e => e.name === "Pull-Up Negative"));
+    for (const e of w.exercises) if (e.key === "apull") assert.equal(e.sets, 4);
+  }
+  assert.equal(C.planDropNegatives(p), false);
 });
