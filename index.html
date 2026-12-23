@@ -198,7 +198,7 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 105;
+const APP_VERSION = 106;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -7331,21 +7331,34 @@ if (restoredDraft){ ui.draft = restoredDraft; ui.draftRestored = true; }
   save();
 })();
 // one-time: Landon swapped bodyweight pull-ups for counterweight-assisted pull-ups (Dec 2026)
+// a workout already in progress keeps a snapshot of its exercises: patch the untouched ones to match the plan
+function progPatchLive(p){
+  const live = p.live; if (!live) return;
+  const fresh = planSession(p.plan, p.state, live.day).items;
+  const untouched = it => !it.sets.some(s => s.done);
+  const keep = live.items.filter(it => !untouched(it) || fresh.some(f => f.key === it.key));
+  for (const f of fresh) if (!keep.some(it => it.key === f.key)){
+    const i = fresh.indexOf(f), after = fresh.slice(0, i).reverse().find(x => keep.some(it => it.key === x.key));
+    keep.splice(after ? keep.findIndex(it => it.key === after.key) + 1 : 0, 0, f);
+  }
+  live.items = keep;
+}
 (function assistedPullSwap(){
   const p = progData();
-  if (!p?.plan || p.live || (p.fixes || []).includes("assistPull")) return;
+  if (!p?.plan || (p.fixes || []).includes("assistPull")) return;
   if (!/^landon\b/i.test(String(data.crew?.name || "").trim())) return;
   if (planUseAssistedPull(p, bwOn(data.weights, todayISO()))){
     if (p.comeback?.rows) p.comeback.rows = p.comeback.rows.map(r => r.key === "pull" ? { key: "apull", name: "Assisted Pull-Up", assist: true, start: p.state.apull.w } : r);
+    progPatchLive(p);
   }
   p.fixes = [...(p.fixes || []), "assistPull"];
   save();
 })();
 (function dropNegatives(){
   const p = progData();
-  if (!p?.plan || p.live || (p.fixes || []).includes("dropNeg")) return;
+  if (!p?.plan || (p.fixes || []).includes("dropNeg")) return;
   if (!/^landon\b/i.test(String(data.crew?.name || "").trim())) return;
-  planDropNegatives(p);
+  if (planDropNegatives(p)) progPatchLive(p);
   p.fixes = [...(p.fixes || []), "dropNeg"];
   save();
 })();

@@ -1464,6 +1464,24 @@ def landon_pullups_become_assisted(pw, url):
         lift = stored(pg)["lifts"][-1]
         assert any(e["name"] == "Assisted Pull-Up" for e in lift["exercises"])
 
+@test
+def landon_fix_patches_workout_in_progress(pw, url):
+    with app(pw, url, _prog_seed(programEnabled=True)) as pg:
+        _start_program(pg)
+        # an old-style plan with bodyweight pull-ups + negatives, Upper A already started, bench set 1 checked
+        pg.evaluate("""data.program.fixes = (data.program.fixes || []).filter(f => f !== 'assistPull' && f !== 'dropNeg');
+          data.crew = { ...(data.crew || {}), name: 'Landon' }; save()""")
+        assert pg.locator("button[aria-label='Pull-Up Negative set 1']").count() == 1
+        pg.click("button[aria-label='Bench Press set 1']")
+        pg.reload(); pg.evaluate("App.tab('lift')")
+        assert pg.locator("button[aria-label^='Pull-Up Negative set']").count() == 0
+        assert pg.locator("button[aria-label^='Pull-Up set']").count() == 0
+        assert pg.locator("button[aria-label^='Assisted Pull-Up set']").count() == 3
+        live = stored(pg)["program"]["live"]
+        names = [i["name"] for i in live["items"]]
+        assert names[0] == "Bench Press" and names[1] == "Assisted Pull-Up", names
+        assert live["items"][0]["sets"][0]["done"] is True                      # progress kept
+
 # --- tests above this line ---
 
 def main():
