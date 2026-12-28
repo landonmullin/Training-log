@@ -200,7 +200,7 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 109;
+const APP_VERSION = 110;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -1636,12 +1636,15 @@ function backupRouteChunks(){
   if (cur.length) chunks.push(JSON.stringify(cur));
   return chunks;
 }
-async function cloudBackup(manual){
+let bkChain = Promise.resolve();
+function cloudBackup(manual){ return bkChain = bkChain.then(() => cloudBackupRun(manual)); }   // one at a time
+async function cloudBackupRun(manual){
   if (!data.crew?.code || !data.crew?.name){ if (manual) toast("Join a crew first — backups live in the crew's project", true); return; }
   try {
     const {db} = await fbInit();
     const key = nameKey(data.crew.name);
     const col = db.collection("crews").doc(data.crew.code).collection("backups");
+    await receiptBackup(db);   // photos first, so the log saved below knows where they are
     const core = backupCore();
     const coreParts = core.length > BK_CORE_CHARS ? splitText(core, BK_CORE_CHARS) : [];
     const chunks = backupRouteChunks();
@@ -1677,9 +1680,9 @@ async function cloudBackup(manual){
 }
 async function cloudListBackups(code){
   const {db} = await fbInit();
-  const snap = await db.collection("crews").doc(code).collection("backups").get();
+  const snap = await db.collection("crews").doc(code).collection("backups").where("name", ">", "").get();   // only main docs have a name; skips downloading photos and pieces
   return snap.docs
-    .filter(d => !d.id.includes("__r") && !d.id.includes("__c"))
+    .filter(d => !/__[rcp]/.test(d.id))
     .map(d => ({ key:d.id, name:d.data().name || d.id, updatedAt:d.data().updatedAt || 0 }))
     .sort((a,b)=>b.updatedAt-a.updatedAt);
 }
@@ -4813,7 +4816,41 @@ async function receiptTx(mode, fn){
 async function receiptPut(id, img){ await receiptTx("readwrite", o => o.put({ id, img, at: Date.now() })); receiptCache.set(id, img); }
 async function receiptGet(id){
   if (receiptCache.has(id)) return receiptCache.get(id);
-  const r = await receiptTx("readonly", o => o.get(id)); if (r) receiptCache.set(id, r.img); return r ? r.img : null;
+  const r = await receiptTx("readonly", o => o.get(id)); if (r){ receiptCache.set(id, r.img); return r.img; }
+  return receiptPull(id);
+}
+// ----- receipt photos in the cloud: one doc per photo beside the log backup, "<CODE>/<name>" remembered per photo -----
+const RECEIPT_MAX = 900000;   // Firestore caps a document at 1 MiB
+const receiptPulls = new Map();
+function receiptHome(){ return data.crew?.code && data.crew?.name ? `${data.crew.code}/${nameKey(data.crew.name)}` : null; }
+function receiptDoc(db, home, id){ const i = home.indexOf("/"); return db.collection("crews").doc(home.slice(0, i)).collection("backups").doc(`${home.slice(i + 1)}__p${id}`); }
+function receiptIds(){ return [...new Set([...data.shifts.flatMap(s => s.receipts || []), ...(data.payClock?.draft?.receipts || [])])]; }
+function receiptPending(){ const up = data.settings.receiptBk || {}, home = receiptHome(); return home ? receiptIds().filter(id => up[id] !== home) : []; }
+async function receiptBackup(db){
+  const home = receiptHome(), up = data.settings.receiptBk = data.settings.receiptBk || {};
+  for (const id of receiptPending()){
+    try {
+      let img = await receiptGet(id); if (!img) continue;
+      if (img.length > RECEIPT_MAX) img = await receiptShrink(await (await fetch(img)).blob());
+      await receiptDoc(db, home, id).set({ owner: home.split("/")[1], img, updatedAt: Date.now() }); up[id] = home;
+    } catch(e){}   // tried again with the next backup
+  }
+  const used = new Set([...receiptIds(), ...(ui.shiftForm?.receipts || []), ...(ui.shiftForm?.removed || [])]);
+  for (const id of Object.keys(up)) if (!used.has(id)){ try { await receiptDoc(db, up[id], id).delete(); delete up[id]; } catch(e){} }
+}
+// after restoring on another phone the pictures come down the first time they're shown
+function receiptPull(id){
+  const home = (data.settings.receiptBk || {})[id] || receiptHome();
+  if (!home || !data.crew?.config) return null;
+  const p = receiptPulls.get(id); if (p && Date.now() - p.at < 60000) return p.run;
+  const run = (async () => {
+    try { const { db } = await fbInit(), d = await receiptDoc(db, home, id).get(); if (!d.exists) return null; const img = d.data().img; await receiptPut(id, img); return img; } catch(e){ return null; }
+  })();
+  receiptPulls.set(id, { at: Date.now(), run }); return run;
+}
+function receiptSync(){   // right after a shift changes, instead of waiting for the daily backup
+  const used = new Set(receiptIds());
+  if (receiptHome() && (receiptPending().length || Object.keys(data.settings.receiptBk || {}).some(id => !used.has(id)))) cloudBackup(false);
 }
 async function receiptDrop(ids){ for (const id of ids || []){ receiptCache.delete(id); try { await receiptTx("readwrite", o => o.delete(id)); } catch(e){} } }
 // phone photos are 3-5 MB; ~2200px keeps small print readable at a tenth of the size
@@ -4821,10 +4858,15 @@ async function receiptShrink(file){
   const url = URL.createObjectURL(file);
   try {
     const im = new Image(); await new Promise((ok, no) => { im.onload = ok; im.onerror = () => no(new Error("unreadable image")); im.src = url; });
-    const k = Math.min(1, 2200 / Math.max(im.naturalWidth, im.naturalHeight)), c = document.createElement("canvas");
-    c.width = Math.max(1, Math.round(im.naturalWidth * k)); c.height = Math.max(1, Math.round(im.naturalHeight * k));
-    c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
-    return c.toDataURL("image/jpeg", 0.82);
+    let out;
+    for (const side of [2200, 1800, 1400, 1000]){   // step down until it fits in one cloud document
+      const k = Math.min(1, side / Math.max(im.naturalWidth, im.naturalHeight)), c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(im.naturalWidth * k)); c.height = Math.max(1, Math.round(im.naturalHeight * k));
+      c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
+      out = c.toDataURL("image/jpeg", side === 2200 ? 0.82 : 0.75);
+      if (out.length <= RECEIPT_MAX) break;
+    }
+    return out;
   } finally { URL.revokeObjectURL(url); }
 }
 // ----- shift form: a draft saved on every keystroke, because opening the camera can reload the app -----
@@ -4844,7 +4886,7 @@ function receiptThumbs(ids, editable){
 async function receiptPaint(){
   for (const el of document.querySelectorAll("img[data-rc]")){
     let img = null; try { img = await receiptGet(el.dataset.rc); } catch(e){}
-    if (img) el.src = img; else if (el.parentNode) el.parentNode.innerHTML = `<span style="font-size:10px;color:var(--sub);line-height:1.2;display:block;padding:4px">photo not on this phone</span>`;
+    if (img) el.src = img; else if (el.parentNode) el.parentNode.innerHTML = `<span style="font-size:10px;color:var(--sub);line-height:1.2;display:block;padding:4px">photo not available</span>`;
   }
 }
 function payClockHTML(){
@@ -4872,7 +4914,7 @@ function shiftFormHTML(){
       <button onclick="App.payFormClose()" style="background:none;border:none;color:var(--sub);font-size:13px;cursor:pointer;padding:8px">cancel</button>
     </div>
     <div class="lbl">Receipt report</div>
-    <div style="font-size:12px;color:var(--sub);margin-bottom:6px">Photos stay on this phone and aren't in the cloud backup.</div>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:6px">${receiptHome() ? "Photos are included in your cloud backup." : "Photos stay on this phone. Join a crew in Settings to back them up."}</div>
     ${f.receipts.length ? `<div style="display:flex;gap:14px;overflow-x:auto;padding:9px 9px 8px 0">${receiptThumbs(f.receipts, true)}</div>` : ""}
     <div style="display:flex;gap:8px;margin-bottom:6px">
       <button class="btn" style="flex:1;margin:0;background:transparent;border:1px solid var(--ink);color:var(--ink)" onclick="$('#receiptCam').click()">Take photo</button>
@@ -5399,7 +5441,7 @@ function renderSettings(){
     ${data.crew?.code ? `
       <div style="font-size:13px;color:var(--sub);line-height:1.5;margin-bottom:10px">
         Your log backs up automatically once a day to the crew's project. If you lose your phone or delete the app, restore below using the crew code and your name.</div>
-      <div style="font-family:var(--mono);font-size:11px;color:var(--sub);margin-bottom:10px">last backup: ${data.settings.cloudBackup?.at ? new Date(data.settings.cloudBackup.at).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}) : "never"}</div>
+      <div style="font-family:var(--mono);font-size:11px;color:var(--sub);margin-bottom:10px">last backup: ${data.settings.cloudBackup?.at ? new Date(data.settings.cloudBackup.at).toLocaleString(undefined,{month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}) : "never"}${receiptIds().length ? `<br>receipt photos: ${receiptIds().length - receiptPending().length} of ${receiptIds().length} backed up` : ""}</div>
       <button class="btn ink" onclick="App.cloudBackupNow()">Back up now</button>
     ` : `<div style="font-size:13px;color:var(--sub);margin-bottom:10px">Join a crew to enable automatic cloud backups — or restore an existing backup below.</div>`}
     <div style="border-top:1px solid var(--grid);margin:14px 0 10px"></div>
@@ -7174,7 +7216,7 @@ window.App = {
     if (f.live){   // still on the clock: keep it with the running shift until clock-out
       if (!data.payClock) return;
       data.payClock.draft = { sales: f.sales, tips: f.tips, notes: f.notes.trim(), receipts: [...f.receipts] };
-      receiptDrop(f.removed); ui.shiftForm = null; shiftFormKeep(); save(); toast("Saved — clock out when you're done"); render(); window.scrollTo(0, 0); return;
+      receiptDrop(f.removed); ui.shiftForm = null; shiftFormKeep(); save(); toast("Saved — clock out when you're done"); render(); window.scrollTo(0, 0); receiptSync(); return;
     }
     let hours;
     const money$ = +f.sales > 0 || +f.tips > 0;   // the receipt can go in before the hours are known
@@ -7197,13 +7239,13 @@ window.App = {
     // jump the view to the period the shift actually lands in, so it's always visible after saving
     ui.payPeriod = shift.periodStart;
     ui.shiftForm = null; shiftFormKeep();
-    save(); toast(old ? "Shift saved ✓" : "Shift added ✓"); render();
+    save(); toast(old ? "Shift saved ✓" : "Shift added ✓"); render(); receiptSync();
   },
   delShift(id){
     if (!confirmDel("shift-"+id)) return;
     receiptDrop(data.shifts.find(s => s.id === id)?.receipts);
     if (ui.shiftForm?.id === id){ receiptDrop(ui.shiftForm.added); ui.shiftForm = null; shiftFormKeep(); }
-    data.shifts = data.shifts.filter(s => s.id !== id); save(); toast("Shift deleted"); render();
+    data.shifts = data.shifts.filter(s => s.id !== id); save(); toast("Shift deleted"); render(); receiptSync();
   },
   // time clock
   payRole(r){ data.settings.payRole = r; save(); render(); },
@@ -7225,7 +7267,7 @@ window.App = {
     if (!confirmDel("clock-cancel")) return;
     receiptDrop(data.payClock?.draft?.receipts);
     if (ui.shiftForm?.live){ receiptDrop(ui.shiftForm.added); ui.shiftForm = null; shiftFormKeep(); }
-    delete data.payClock; save(); toast("Clock-in cancelled"); render(); },
+    delete data.payClock; save(); toast("Clock-in cancelled"); render(); receiptSync(); },
   clockOut(){
     const c = data.payClock; if (!c) return;
     const now = Date.now(), date = isoFromDate(new Date(c.at));
@@ -7246,7 +7288,7 @@ window.App = {
       ui.payPeriod = s.periodStart;
       toast(`Clocked out — ${s.hours}h saved`);
     }
-    shiftFormKeep(); save(); render(); $("#shiftForm")?.scrollIntoView({ block: "start" });
+    shiftFormKeep(); save(); render(); $("#shiftForm")?.scrollIntoView({ block: "start" }); receiptSync();
   },
   // receipts
   async receiptAdd(files){
@@ -7271,7 +7313,7 @@ window.App = {
     shiftFormKeep(); render();
   },
   async receiptView(id){
-    const img = await receiptGet(id).catch(() => null); if (!img){ toast("That photo isn't on this phone", true); return; }
+    const img = await receiptGet(id).catch(() => null); if (!img){ toast("Couldn't load that photo — check your connection", true); return; }
     $("#receiptViewer")?.remove();
     const el = document.createElement("div"); el.id = "receiptViewer"; el.setAttribute("role", "dialog"); el.setAttribute("aria-label", "Receipt photo");
     el.style.cssText = "position:fixed;inset:0;z-index:60;background:#000;display:flex;flex-direction:column";

@@ -281,6 +281,7 @@ FAKE_FS = """() => {
   });
   const mkCol = path => ({
     doc: id => mkDoc(path + "/" + id),
+    where: (f, op, v) => ({ get: async () => { const all = await mkCol(path).get(); return { docs: all.docs.filter(d => d.data()[f] !== undefined && d.data()[f] > v) }; } }),
     get: async () => ({ docs: Object.keys(__fs).filter(k => k.startsWith(path + "/") && !k.slice(path.length + 1).includes("/"))
       .map(k => ({ id: k.slice(path.length + 1), data: () => __fs[k] })) }),
   });
@@ -1596,6 +1597,49 @@ def v107_grats_fold_into_tips_when_edited(pw, url):
         pg.click("text=edit / add receipt"); assert pg.input_value("#p_tips") == "250"
         pg.click("text=Save changes"); s = stored(pg)["shifts"][0]
         assert s["tips"] == 250 and "grat" not in s and pg.evaluate("computeShift(data.shifts[0]).net") == before
+
+def crew_pay_seed():
+    d = backup_seed(); d["settings"]["payEnabled"] = True; return d
+
+@test
+def receipt_photos_back_up_and_restore_on_a_new_phone(pw, url):
+    with app(pw, url, crew_pay_seed()) as pg:
+        pg.evaluate(FAKE_FS); open_pay(pg); pg.click("text=+ Log a shift")
+        assert "included in your cloud backup" in pg.inner_text("#shiftForm")
+        add_photo(pg); pg.fill("#p_sales", "900"); pg.click("text=Add shift"); pg.evaluate("bkChain")
+        fs = pg.evaluate("__fs"); rid = stored(pg)["shifts"][0]["receipts"][0]
+        doc = fs[f"crews/ABC123/backups/landon__p{rid}"]
+        assert doc["img"].startswith("data:image/jpeg") and doc["img"] == pg.evaluate(f"receiptGet('{rid}')")
+        assert [b["name"] for b in pg.evaluate("cloudListBackups('ABC123')")] == ["Landon"]
+        pg.evaluate("App.tab('settings')"); assert "1 of 1 backed up" in pg.inner_text("#view")
+    with app(pw, url, crew_pay_seed()) as pg:                        # brand new phone: no photos on it
+        pg.evaluate(FAKE_FS); pg.evaluate("f => { window.__fs = f; }", fs)
+        assert photo_count(pg) == 0
+        pg.evaluate("async () => { ui.pendingRestore = await cloudFetchBackup('ABC123', 'landon'); App.confirmRestore(); App.tab('pay'); }")
+        pg.wait_for_function("document.querySelector('img[data-rc]')?.src.startsWith('data:image/jpeg')")
+        assert photo_count(pg) == 1                                  # and now it's kept on this phone too
+        sid = stored(pg)["shifts"][0]["id"]
+        pg.evaluate(f"App.delShift('{sid}'); App.delShift('{sid}')"); pg.evaluate("bkChain")
+        assert not any("__p" in k for k in pg.evaluate("Object.keys(__fs)"))   # deleting the shift deletes the cloud copy
+
+@test
+def failed_photo_upload_is_retried_and_never_blocks_the_log(pw, url):
+    with app(pw, url, crew_pay_seed()) as pg:
+        pg.evaluate(FAKE_FS)
+        pg.evaluate("window.__real = receiptDoc; receiptDoc = () => ({ set: async () => { throw new Error('no signal'); }, delete: async () => {} })")
+        open_pay(pg); pg.click("text=Clock in as server"); pg.click("text=Add receipt or notes"); add_photo(pg)
+        pg.click("text=Save for clock-out"); pg.evaluate("bkChain")
+        assert "crews/ABC123/backups/landon" in pg.evaluate("Object.keys(__fs)") and len(pg.evaluate("receiptPending()")) == 1
+        pg.evaluate("receiptDoc = window.__real; cloudBackup(false)"); pg.evaluate("bkChain")
+        assert pg.evaluate("receiptPending()") == [] and any("__p" in k for k in pg.evaluate("Object.keys(__fs)"))
+
+@test
+def busy_photo_is_shrunk_to_fit_the_cloud(pw, url):
+    with app(pw, url, crew_pay_seed()) as pg:
+        n = pg.evaluate("""async () => { const c = document.createElement('canvas'); c.width = 3000; c.height = 4000; const x = c.getContext('2d'), im = x.createImageData(3000, 4000);
+          for (let i = 0; i < im.data.length; i += 4){ const v = 90 + Math.random() * 60; im.data[i] = v; im.data[i+1] = v; im.data[i+2] = v; im.data[i+3] = 255; } x.putImageData(im, 0, 0);
+          return (await receiptShrink(await new Promise(r => c.toBlob(r, 'image/jpeg', .95)))).length; }""")
+        assert 50_000 < n <= 900_000, n
 
 # --- tests above this line ---
 
