@@ -1482,6 +1482,107 @@ def landon_fix_patches_workout_in_progress(pw, url):
         assert names[0] == "Bench Press" and names[1] == "Assisted Pull-Up", names
         assert live["items"][0]["sets"][0]["done"] is True                      # progress kept
 
+RECEIPT_PNG = ROOT / "tests" / "fixtures" / "receipt.png"
+def pay_seed(key="GEMKEY", **over):
+    d = base(**over); d["settings"].update({"payEnabled": True, "aiKey": key}); return d
+def receipt_reply(**kw): return gem_text(json.dumps(kw))
+def photo_count(pg): return pg.evaluate("receiptTx('readonly', o => o.count())")
+def open_pay(pg): pg.evaluate("App.tab('pay')")
+
+@test
+def receipt_photo_fills_shift_and_is_kept(pw, url):
+    seen = []
+    def g(req):
+        seen.append(json.loads(req.post_data))
+        return receipt_reply(date=None, clock_in="16:58", clock_out="22:41", hours=5.72, net_sales=1234.5, tips=210.25, gratuity=45, tips_include_gratuity=False)
+    with app(pw, url, pay_seed(), gemini=g) as pg:
+        open_pay(pg); pg.click("text=+ Log a shift")
+        pg.set_input_files("#receiptCam", str(RECEIPT_PNG))
+        pg.wait_for_selector("text=Filled from the receipt")
+        assert pg.input_value("#p_sales") == "1234.5" and pg.input_value("#p_tips") == "210.25" and pg.input_value("#p_grat") == "45"
+        assert pg.input_value("#pIn") == "16:58" and pg.input_value("#pOut") == "22:41"
+        part = seen[0]["contents"][0]["parts"][0]["inlineData"]
+        assert part["mimeType"] == "image/jpeg" and len(part["data"]) > 5000 and "tools" not in seen[0]
+        assert stored(pg)["shifts"] == []                     # nothing is logged until he saves
+        pg.fill("#pNotes", "Patio <b>section</b>\n12-top at 7"); pg.click("text=Add shift")
+        s = stored(pg)["shifts"][0]
+        assert s["sales"] == 1234.5 and s["grat"] == 45 and s["hours"] == 5.72 and len(s["receipts"]) == 1 and s["notes"].startswith("Patio <b>")
+        pg.reload(); open_pay(pg)                             # still there after closing the app
+        assert "Patio <b>section</b>" in pg.inner_text("#view") and "incl. $45.00 grats" in pg.inner_text("#view")
+        pg.wait_for_function("document.querySelector('img[data-rc]').src.startsWith('data:image/jpeg')")
+        pg.click("[aria-label='View receipt']")
+        assert pg.locator("#receiptViewer img").count() == 1
+        pg.click("#rvClose"); assert pg.locator("#receiptViewer").count() == 0
+        assert "image/jpeg" not in pg.evaluate("backupCore()") and "Patio" in pg.evaluate("backupCore()")
+        sid = s["id"]; pg.evaluate(f"App.delShift('{sid}'); App.delShift('{sid}')"); pg.wait_for_timeout(200)
+        assert photo_count(pg) == 0
+
+@test
+def receipt_keeps_typed_numbers_and_survives_reload(pw, url):
+    with app(pw, url, pay_seed(), gemini=lambda r: receipt_reply(net_sales=900, tips=150)) as pg:
+        open_pay(pg); pg.click("text=+ Log a shift")
+        pg.fill("#p_sales", "880"); pg.fill("#pNotes", "slow night")
+        pg.click("text=Enter in/out"); assert pg.input_value("#p_sales") == "880"      # used to be wiped
+        pg.reload(); open_pay(pg)                                                     # iOS can reload when the camera opens
+        assert pg.input_value("#p_sales") == "880" and pg.input_value("#pNotes") == "slow night"
+        pg.set_input_files("#receiptPick", str(RECEIPT_PNG)); pg.wait_for_selector("text=use receipt")
+        assert pg.input_value("#p_sales") == "880" and pg.input_value("#p_tips") == "150"
+        pg.click("text=use receipt"); assert pg.input_value("#p_sales") == "900"
+        assert photo_count(pg) == 1
+        pg.click("#shiftForm >> text=cancel"); pg.wait_for_timeout(200)
+        assert photo_count(pg) == 0 and stored(pg)["shifts"] == []
+
+@test
+def receipt_without_key_or_on_error_still_saves_photo(pw, url):
+    with app(pw, url, pay_seed(key="")) as pg:
+        open_pay(pg); pg.click("text=+ Log a shift")
+        pg.set_input_files("#receiptCam", str(RECEIPT_PNG)); pg.wait_for_selector("[aria-label='Remove receipt']")
+        assert "Gemini key" in pg.inner_text("#receiptMsg")
+        pg.fill("#p_hours", "6"); pg.click("text=Add shift")
+        assert len(stored(pg)["shifts"][0]["receipts"]) == 1
+    with app(pw, url, pay_seed(), gemini=lambda r: (429, json.dumps({"error": {"message": "quota"}}))) as pg:
+        open_pay(pg); pg.click("text=+ Log a shift")
+        pg.set_input_files("#receiptCam", str(RECEIPT_PNG)); pg.wait_for_selector("text=Your photo is saved")
+    with app(pw, url, pay_seed(), gemini=lambda r: receipt_reply(net_sales=None, tips=None)) as pg:
+        open_pay(pg); pg.click("text=+ Log a shift")
+        pg.set_input_files("#receiptCam", str(RECEIPT_PNG)); pg.wait_for_selector("text=Couldn't find any shift numbers")
+        assert pg.input_value("#p_sales") == ""
+
+@test
+def time_clock_logs_real_hours(pw, url):
+    with app(pw, url, pay_seed()) as pg:
+        open_pay(pg)
+        pg.click("#payClock >> text=Manager"); pg.click("text=Clock in as manager")
+        assert pg.locator("#payOn").count() == 1
+        pg.evaluate("data.payClock.at -= (5*60+30)*60000; save()")
+        pg.reload(); open_pay(pg)                              # keeps running with the app closed
+        assert "5h 30m" in pg.inner_text("#clockRun")
+        pg.click("#payClock >> text=Clock out")
+        s = stored(pg)["shifts"][0]
+        assert s["role"] == "supervisor" and s["hours"] == 5.5 and s["in"] and s["out"] and "payClock" not in stored(pg)
+        assert pg.locator("#payOn").count() == 0
+        pg.fill("#p_sales", "500"); pg.fill("#p_tips", "90"); pg.fill("#pNotes", "closed"); pg.click("text=Save changes")
+        ss = stored(pg)["shifts"]
+        assert len(ss) == 1 and ss[0]["sales"] == 500 and ss[0]["hours"] == 5.5 and ss[0]["notes"] == "closed"
+
+@test
+def forgotten_clock_out_asks_for_the_time(pw, url):
+    with app(pw, url, pay_seed()) as pg:
+        open_pay(pg); pg.click("text=Clock in as server")
+        pg.evaluate("data.payClock.at -= 20*3600000; save(); render()")
+        pg.click("#payClock >> text=Clock out")
+        assert stored(pg)["shifts"] == [] and pg.input_value("#pIn") and pg.input_value("#pOut") == ""
+        pg.click("text=Add shift"); assert stored(pg)["shifts"] == []
+
+@test
+def old_shift_can_be_edited(pw, url):
+    seed = pay_seed(shifts=[{"id": "s1", "date": iso_shift(0), "periodStart": iso_shift(0), "role": "server", "hours": 5, "sales": 1000, "tips": 200}])
+    with app(pw, url, seed) as pg:
+        open_pay(pg); assert "$190.65" in pg.inner_text("#view")       # gross unchanged by the new fields
+        pg.click("text=edit / add receipt"); assert pg.input_value("#p_tips") == "200" and pg.input_value("#p_hours") == "5"
+        pg.fill("#pNotes", "added later"); pg.click("text=Save changes")
+        s = stored(pg)["shifts"]; assert len(s) == 1 and s[0]["id"] == "s1" and s[0]["notes"] == "added later" and s[0]["tips"] == 200
+
 # --- tests above this line ---
 
 def main():

@@ -194,11 +194,13 @@
 <input type="file" id="gpxFile" multiple style="display:none">
 <input type="file" id="importFile" accept=".json,application/json" style="display:none">
 <input type="file" id="csvFile" style="display:none">
+<input type="file" id="receiptCam" accept="image/*" capture="environment" style="display:none">
+<input type="file" id="receiptPick" accept="image/*" multiple style="display:none">
 
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 106;
+const APP_VERSION = 107;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -818,27 +820,6 @@ function payPeriodRange(startIso){
     end: isoFromDate(new Date(y, m-1, d + 13)),    // Thursday, 14th day of the period
     payday: isoFromDate(new Date(y, m-1, d + 21))  // following Friday (1-week lag)
   };
-}
-function computeShift(s){
-  const rate = s.role==="supervisor" ? 15.0 : 2.13;
-  const hours = +s.hours || 0;
-  const sales = +s.sales || 0;
-  const tips = +s.tips || 0;
-  const hourly = Math.round(hours*rate*100)/100;
-  const tipRate = sales > 0 ? Math.round(tips/sales*1000)/10 : null;   // tips as % of sales
-  const tipout = Math.round(sales*0.02*100)/100;
-  const finalTips = Math.round((tips - tipout)*100)/100;
-  const gross = Math.round((hourly + finalTips)*100)/100;
-  const taxes = Math.round(gross*0.20*100)/100;
-  const net = Math.round((gross - taxes)*100)/100;
-  return { rate, hours, sales, tips, hourly, tipout, finalTips, gross, taxes, net, tipRate };
-}
-function hoursBetween(inT, outT){
-  if (!inT || !outT) return null;
-  const [ih,im] = inT.split(":").map(Number), [oh,om] = outT.split(":").map(Number);
-  let mins = (oh*60+om) - (ih*60+im);
-  if (mins < 0) mins += 24*60;
-  return Math.round(mins/60*100)/100;
 }
 const money = n => "$" + (n||0).toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2});
 
@@ -1753,7 +1734,8 @@ const ui = {
   classPick: {}, classPickerOpen: null, classSearch: "", focusClassSearch: false,
   groceryLists: null, groceryItems: null, groceryOpenId: null, groceryNewOpen: false, groceryPick: [],
   updateMsg: null, updateReady: null, draftRestored: false,
-  payPeriod: null, payHoursMode: "direct", payYtdOpen: false, payFormOpen: false,
+  payPeriod: null, payYtdOpen: false, receiptBusy: false,
+  shiftForm: (() => { try { return JSON.parse(localStorage.getItem("ftrack-shift-form")); } catch(e){ return null; } })(),
   expandedLifts: new Set(),
   confirmKey: null, pendingRestore: null,
   trendView: null,
@@ -1813,7 +1795,7 @@ function renderNav(){
   if (pb){
     pb.style.display = data.settings.payEnabled ? "flex" : "none";
     pb.className = "hdrbtn" + (ui.tab==="pay" ? " on" : "");
-    pb.innerHTML = `<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 9v6M18 9v6"/></svg>`;
+    pb.innerHTML = `<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 9v6M18 9v6"/></svg>${data.payClock ? `<span class="badge" id="payOn" aria-label="on the clock" style="background:#2B8A3E;width:12px;height:12px;padding:0;top:-4px;right:-4px"></span>` : ""}`;
   }
   const sb = $("#settingsBtn");
   sb.className = "hdrbtn" + (ui.tab==="settings" ? " on" : "");
@@ -4186,6 +4168,59 @@ function streakFromStart(start, today, cur){
   if (count <= (c.count || 0)) return c;
   return { count, lastDay: today, best: Math.max(c.best || 0, count) };
 }
+// ---------- shifts ----------
+function computeShift(s){
+  const rate = s.role==="supervisor" ? 15.0 : 2.13;
+  const hours = +s.hours || 0;
+  const sales = +s.sales || 0;
+  const grat = +s.grat || 0;
+  const tips = Math.round(((+s.tips || 0) + grat)*100)/100;           // tips + auto-gratuities
+  const hourly = Math.round(hours*rate*100)/100;
+  const tipRate = sales > 0 ? Math.round(tips/sales*1000)/10 : null;   // tips as % of sales
+  const tipout = Math.round(sales*0.02*100)/100;
+  const finalTips = Math.round((tips - tipout)*100)/100;
+  const gross = Math.round((hourly + finalTips)*100)/100;
+  const taxes = Math.round(gross*0.20*100)/100;
+  const net = Math.round((gross - taxes)*100)/100;
+  return { rate, hours, sales, tips, grat, hourly, tipout, finalTips, gross, taxes, net, tipRate };
+}
+function hoursBetween(inT, outT){
+  if (!inT || !outT) return null;
+  const [ih,im] = inT.split(":").map(Number), [oh,om] = outT.split(":").map(Number);
+  let mins = (oh*60+om) - (ih*60+im);
+  if (mins < 0) mins += 24*60;
+  return Math.round(mins/60*100)/100;
+}
+function fmtClock(t){ const [h, m] = String(t).split(":").map(Number); return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; }
+function fmtElapsed(ms){ const m = Math.max(0, Math.floor(ms / 60000)); return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`; }
+// what the model read off an end-of-shift report -> clean values (null = not on the receipt)
+function receiptParse(text){
+  let j; const m = String(text || "").match(/\{[\s\S]*\}/);
+  try { j = JSON.parse(m[0]); } catch(e){ return null; }
+  const num = v => { if (v == null || v === "") return null; const n = typeof v === "number" ? v : parseFloat(String(v).replace(/[$,\s]/g, "")); return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null; };
+  const time = v => { const x = String(v || "").trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])?\.?m?\.?$/i); if (!x) return null;
+    let h = +x[1]; const mi = +x[2], ap = (x[3] || "").toLowerCase(); if (ap === "p" && h < 12) h += 12; if (ap === "a" && h === 12) h = 0;
+    return h < 24 && mi < 60 ? `${String(h).padStart(2, "0")}:${x[2]}` : null; };
+  const hrs = num(j.hours), grat = num(j.gratuity); let tips = num(j.tips);
+  if (j.tips_include_gratuity === true && tips != null && grat != null && tips >= grat) tips = Math.round((tips - grat) * 100) / 100;
+  return { date: /^\d{4}-\d{2}-\d{2}$/.test(String(j.date || "")) ? j.date : null, in: time(j.clock_in), out: time(j.clock_out),
+    hours: hrs > 0 && hrs <= 24 ? hrs : null, sales: num(j.net_sales), tips, grat };
+}
+// put receipt values into the empty boxes of the shift form; anything already there is kept and reported
+function receiptMerge(f, r, today){
+  const filled = [], differs = [];
+  for (const k of ["sales", "tips", "grat"]){
+    if (r[k] == null) continue;
+    if (f[k] === "" || f[k] == null){ f[k] = String(r[k]); filled.push(k); }
+    else if (Math.abs(+f[k] - r[k]) > 0.004) differs.push({ key: k, value: r[k] });
+  }
+  if (!f.clocked && !f.hours && !f.in && !f.out){
+    if (r.in && r.out){ f.mode = "time"; f.in = r.in; f.out = r.out; filled.push("hours"); }
+    else if (r.hours){ f.mode = "direct"; f.hours = String(r.hours); filled.push("hours"); }
+  }
+  if (!f.id && !f.clocked && !f.dateSet && r.date && r.date !== f.date && r.date <= today && progDaysBetween(r.date, today) <= 60){ f.date = r.date; filled.push("date"); }
+  return { filled, differs };
+}
 // @food-core-end
 // ----- food: view-only day card, calendar card, Cronometer sync -----
 const NUTRI_SOURCE = { health: "from Cronometer · Apple Health sync", cronometer: "from a Cronometer CSV import", log: "logged in this app", manual: "entered manually" };
@@ -4475,14 +4510,14 @@ function aiSystemPrompt(){
   return `You are the assistant inside Training Log, the user's personal fitness, nutrition and school tracker app. Today is ${weekdayOf(t)}, ${t}. Resolve relative dates ("yesterday", "Friday", "next week") from today. Always use the tools to read or change data; never invent numbers or dates. Reply in 1-3 short plain sentences without tables or headings. After adding something, say exactly what was added. If a tool returns an error, explain it briefly and say what is needed.
 The user's classes: ${data.school.classes.map(c => c.name).join("; ") || "none yet"}. Daily calorie goal: ${data.settings.kcalTarget || "not set"} (${data.settings.kcalMode === "bulk" ? "bulking" : "cutting"}${data.settings.kcalLow || data.settings.kcalHigh ? `, green range ${data.settings.kcalLow || "?"}–${data.settings.kcalHigh || "?"}` : ""}).`;
 }
-async function aiCall(contents){
+async function aiCall(contents, opts = {}){
   const key = (data.settings.aiKey || "").trim();
   const go = async model => {
-    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 30000);
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), opts.timeout || 30000);
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
         method: "POST", signal: ctl.signal, headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify({ systemInstruction: { parts: [{ text: aiSystemPrompt() }] }, contents, tools: [{ functionDeclarations: AI_TOOLS }] }) });
+        body: JSON.stringify(opts.body ? { ...opts.body, contents } : { systemInstruction: { parts: [{ text: aiSystemPrompt() }] }, contents, tools: [{ functionDeclarations: AI_TOOLS }] }) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok){ const e = new Error(j.error?.message || "HTTP " + r.status); e.status = r.status; throw e; }
       return j;
@@ -4789,12 +4824,135 @@ function renderWeight(){
   return html;
 }
 
+// ----- receipt photos: kept in IndexedDB on this phone (localStorage is far too small for pictures) -----
+let receiptDBp = null;
+const receiptCache = new Map();
+function receiptDB(){
+  return receiptDBp || (receiptDBp = new Promise((ok, no) => {
+    const q = indexedDB.open("ftrack-receipts", 1);
+    q.onupgradeneeded = () => q.result.createObjectStore("photos", { keyPath: "id" });
+    q.onsuccess = () => ok(q.result); q.onerror = () => { receiptDBp = null; no(q.error); };
+  }));
+}
+async function receiptTx(mode, fn){
+  const db = await receiptDB();
+  return new Promise((ok, no) => { const t = db.transaction("photos", mode), q = fn(t.objectStore("photos")); t.oncomplete = () => ok(q.result); t.onerror = t.onabort = () => no(t.error); });
+}
+async function receiptPut(id, img){ await receiptTx("readwrite", o => o.put({ id, img, at: Date.now() })); receiptCache.set(id, img); }
+async function receiptGet(id){
+  if (receiptCache.has(id)) return receiptCache.get(id);
+  const r = await receiptTx("readonly", o => o.get(id)); if (r) receiptCache.set(id, r.img); return r ? r.img : null;
+}
+async function receiptDrop(ids){ for (const id of ids || []){ receiptCache.delete(id); try { await receiptTx("readwrite", o => o.delete(id)); } catch(e){} } }
+// phone photos are 3-5 MB; ~2200px keeps small print readable at a tenth of the size
+async function receiptShrink(file){
+  const url = URL.createObjectURL(file);
+  try {
+    const im = new Image(); await new Promise((ok, no) => { im.onload = ok; im.onerror = () => no(new Error("unreadable image")); im.src = url; });
+    const k = Math.min(1, 2200 / Math.max(im.naturalWidth, im.naturalHeight)), c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(im.naturalWidth * k)); c.height = Math.max(1, Math.round(im.naturalHeight * k));
+    c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
+    return c.toDataURL("image/jpeg", 0.82);
+  } finally { URL.revokeObjectURL(url); }
+}
+const RECEIPT_PROMPT = () => `You read end-of-shift server reports (checkout / cash-out receipts) from restaurant point-of-sale systems. Today is ${todayISO()}. The photos are one report, possibly in several pieces. Copy only what is printed; use null for anything missing or unreadable, and never estimate or calculate.
+net_sales: net sales (after discounts, before tax). If only one sales total is printed, use it.
+tips: total tips for the shift, card plus cash or declared, NOT counting automatic gratuity.
+gratuity: automatic gratuity, auto-grat, service charge or large-party gratuity total.
+tips_include_gratuity: true only if the printed tips figure you copied already contains that gratuity.
+date: business date, YYYY-MM-DD. clock_in, clock_out: HH:MM in 24-hour time. hours: decimal hours worked.`;
+const RECEIPT_SCHEMA = { type: "OBJECT", properties: {
+  date: { type: "STRING", nullable: true }, clock_in: { type: "STRING", nullable: true }, clock_out: { type: "STRING", nullable: true },
+  hours: { type: "NUMBER", nullable: true }, net_sales: { type: "NUMBER", nullable: true }, tips: { type: "NUMBER", nullable: true },
+  gratuity: { type: "NUMBER", nullable: true }, tips_include_gratuity: { type: "BOOLEAN", nullable: true } } };
+async function receiptAsk(ids){
+  const imgs = (await Promise.all(ids.map(receiptGet))).filter(Boolean);
+  if (!imgs.length) return null;
+  const res = await aiCall([{ role: "user", parts: [...imgs.map(d => ({ inlineData: { mimeType: "image/jpeg", data: d.split(",")[1] } })), { text: "Read this report." }] }],
+    { timeout: 60000, body: { systemInstruction: { parts: [{ text: RECEIPT_PROMPT() }] }, generationConfig: { responseMimeType: "application/json", responseSchema: RECEIPT_SCHEMA } } });
+  return receiptParse((res.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || "").join(""));
+}
+// ----- shift form: a draft saved on every keystroke, because opening the camera can reload the app -----
+const SHIFT_FORM_KEY = "ftrack-shift-form";
+const ROLE_NAME = r => r === "supervisor" ? "Manager" : "Server";
+function shiftFormKeep(){ try { ui.shiftForm ? localStorage.setItem(SHIFT_FORM_KEY, JSON.stringify(ui.shiftForm)) : localStorage.removeItem(SHIFT_FORM_KEY); } catch(e){} }
+function shiftFormNew(date){ return { id: null, role: data.settings.payRole || "server", date, mode: "direct", hours: "", in: "", out: "", sales: "", tips: "", grat: "", notes: "", receipts: [], added: [], removed: [] }; }
+function shiftFormFrom(s){
+  const v = x => x ? String(x) : "";
+  return { id: s.id, role: s.role, date: s.date, mode: s.in && s.out ? "time" : "direct", hours: v(s.hours), in: s.in || "", out: s.out || "", clocked: !!s.clocked,
+    sales: v(s.sales), tips: v(s.tips), grat: v(s.grat), notes: s.notes || "", receipts: [...(s.receipts || [])], added: [], removed: [] };
+}
+function hhmm(ms){ const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
+function receiptThumbs(ids, editable){
+  return (ids || []).map(id => `<div style="position:relative;flex:none"><button onclick="App.receiptView('${id}')" aria-label="View receipt" style="width:64px;height:84px;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--paper);cursor:pointer"><img data-rc="${id}" alt="Receipt" style="width:100%;height:100%;object-fit:cover;display:block"></button>${editable ? `<button onclick="App.receiptRemove('${id}')" aria-label="Remove receipt" style="position:absolute;top:-8px;right:-8px;width:26px;height:26px;border-radius:50%;border:none;background:var(--danger);color:#fff;font-size:13px;cursor:pointer">✕</button>` : ""}</div>`).join("");
+}
+async function receiptPaint(){
+  for (const el of document.querySelectorAll("img[data-rc]")){
+    let img = null; try { img = await receiptGet(el.dataset.rc); } catch(e){}
+    if (img) el.src = img; else if (el.parentNode) el.parentNode.innerHTML = `<span style="font-size:10px;color:var(--sub);line-height:1.2;display:block;padding:4px">photo not on this phone</span>`;
+  }
+}
+function payClockHTML(){
+  const c = data.payClock;
+  if (!c){
+    const role = data.settings.payRole || "server";
+    return `<div class="card" id="payClock">
+      <div class="seg" style="margin-bottom:10px"><button class="${role==="server"?"on":""}" onclick="App.payRole('server')">Server</button><button class="${role==="supervisor"?"on":""}" onclick="App.payRole('supervisor')">Manager</button></div>
+      <button class="btn" style="background:#2B8A3E;color:#fff" onclick="App.clockIn()">Clock in as ${ROLE_NAME(role).toLowerCase()}</button></div>`;
+  }
+  return `<div class="card" id="payClock" style="border-left:4px solid #2B8A3E">
+    <div style="display:flex;justify-content:space-between;align-items:baseline"><b>On the clock · ${ROLE_NAME(c.role)}</b><span id="clockRun" style="font-family:var(--mono);font-weight:700;font-size:20px;color:#2B8A3E">${fmtElapsed(Date.now() - c.at)}</span></div>
+    <div style="display:flex;align-items:center;gap:8px;margin:8px 0 10px;font-size:13px;color:var(--sub)"><label for="clockAt">Clocked in at</label><input type="time" id="clockAt" value="${hhmm(c.at)}" onblur="App.clockFix(this.value)" style="width:auto;padding:6px 8px"></div>
+    <button class="btn ink" onclick="App.clockOut()">Clock out</button>
+    <div style="text-align:center;margin-top:8px">${delBtn("clock-cancel", "App.clockCancel()", "cancel this clock-in", "tap again to cancel")}</div></div>`;
+}
+function shiftFormHTML(){
+  const f = ui.shiftForm, NAMES = { sales: "sales", tips: "tips", grat: "grats", hours: "hours", date: "date" };
+  const box = (k, label, ph) => `<div style="flex:1;min-width:0"><div class="lbl">${label}</div><input class="mono" type="number" inputmode="decimal" id="p_${k}" value="${esc(f[k])}" placeholder="${ph}" oninput="App.shiftSet('${k}',this.value)"></div>`;
+  const rd = f.read, key = !!(data.settings.aiKey || "").trim();
+  return `<div class="card" id="shiftForm" style="border-left:4px solid var(--ink);scroll-margin-top:84px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <span class="lbl" style="margin:0">${f.id ? "Edit shift" : "Log a shift"}</span>
+      <button onclick="App.payFormClose()" style="background:none;border:none;color:var(--sub);font-size:13px;cursor:pointer;padding:8px">cancel</button>
+    </div>
+    <div class="lbl">Receipt report</div>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:6px">Photos stay on this phone and aren't in the cloud backup.</div>
+    ${f.receipts.length ? `<div style="display:flex;gap:14px;overflow-x:auto;padding:9px 9px 8px 0">${receiptThumbs(f.receipts, true)}</div>` : ""}
+    <div style="display:flex;gap:8px;margin-bottom:6px">
+      <button class="btn" style="flex:1;margin:0;background:transparent;border:1px solid var(--ink);color:var(--ink)" onclick="$('#receiptCam').click()">Take photo</button>
+      <button class="btn" style="flex:1;margin:0;background:transparent;border:1px solid var(--line);color:var(--ink)" onclick="$('#receiptPick').click()">Choose photo</button>
+    </div>
+    <div id="receiptMsg" role="status" style="font-size:12px;line-height:1.45;color:var(--sub);margin-bottom:10px">${ui.receiptBusy ? "Reading the receipt…"
+      : rd?.error ? `<span style="color:var(--danger)">${esc(rd.error)}</span>`
+      : rd ? `${rd.filled.length ? `<b style="color:var(--ink)">Filled from the receipt: ${rd.filled.map(k => NAMES[k]).join(", ")}.</b> Check them before saving.` : rd.differs.length ? "" : "Nothing new to fill in."}${rd.differs.map(d => ` <span style="display:block;margin-top:4px">Receipt says ${NAMES[d.key]} ${money(d.value)}, you have ${money(+f[d.key])}. <button class="linkbtn" style="font-size:12px;padding:0" onclick="App.receiptUse('${d.key}')">use receipt</button></span>`).join("")}`
+      : key ? "Google Gemini reads the photo and fills in the numbers. On its free tier, Google may use what you send to improve its products."
+      : `Photos are saved either way. To fill in the numbers automatically, add a free Gemini key in <button class="linkbtn" style="font-size:12px;padding:0" onclick="App.setGroupGo('feat')">Settings › Features</button>.`}
+      ${key && f.receipts.length && !ui.receiptBusy ? `<button class="linkbtn" style="font-size:12px;padding:0;margin-left:4px" onclick="App.receiptRead()">read again</button>` : ""}</div>
+    <div style="display:flex;gap:8px;margin:6px 0 8px">
+      <select id="pRole" onchange="App.shiftSet('role',this.value)"><option value="server" ${f.role==="server"?"selected":""}>Server ($2.13/hr)</option><option value="supervisor" ${f.role==="supervisor"?"selected":""}>Manager ($15/hr)</option></select>
+      <input type="date" id="pDate" value="${f.date}" onchange="App.shiftSet('date',this.value)">
+    </div>
+    <div class="seg" style="margin-bottom:8px">
+      <button class="${f.mode!=="time"?"on":""}" onclick="App.payHoursMode('direct')">Enter hours</button>
+      <button class="${f.mode==="time"?"on":""}" onclick="App.payHoursMode('time')">Enter in/out</button>
+    </div>
+    ${f.mode==="time" ? `<div style="display:flex;gap:8px;margin-bottom:8px">
+        <div style="flex:1"><div class="lbl">Clock in</div><input type="time" id="pIn" value="${f.in}" onchange="App.shiftSet('in',this.value)"></div>
+        <div style="flex:1"><div class="lbl">Clock out</div><input type="time" id="pOut" value="${f.out}" onchange="App.shiftSet('out',this.value)"></div></div>`
+      : `<div style="margin-bottom:8px">${box("hours", "Hours worked", "8")}</div>`}
+    <div style="display:flex;gap:8px;margin-bottom:8px">${box("sales", "Sales ($)", "1200")}${box("tips", "Tips ($)", "300")}${box("grat", "Grats ($)", "0")}</div>
+    <div class="lbl">Notes</div>
+    <textarea id="pNotes" rows="3" placeholder="Section, big parties, anything worth remembering" oninput="App.shiftSet('notes',this.value)" style="margin-bottom:8px">${esc(f.notes)}</textarea>
+    <div style="font-family:var(--mono);font-size:11px;color:var(--sub);margin-bottom:10px">auto: tip-out 2% of sales · taxes 20% of gross</div>
+    <button class="btn ink" onclick="App.addShift()">${f.id ? "Save changes" : "Add shift"}</button>
+  </div>`;
+}
+setInterval(() => { const el = document.querySelector("#clockRun"); if (el && data.payClock) el.textContent = fmtElapsed(Date.now() - data.payClock.at); }, 10000);
+
 // ----- pay tracker -----
 function renderPay(){
   const startIso = ui.payPeriod || payPeriodStart(todayISO());
   const {end, payday} = payPeriodRange(startIso);
-  // default the shift-date input to today if today falls in this period, else the period's start day
-  const defaultShiftDate = (payPeriodStart(todayISO())===startIso) ? todayISO() : startIso;
   const shifts = data.shifts.filter(s=>payPeriodStart(s.date)===startIso).sort((a,b)=>a.date<b.date?-1:1);
   const tot = shifts.reduce((t,s)=>{ const c=computeShift(s);
     t.hours+=c.hours; t.hourly+=c.hourly; t.finalTips+=c.finalTips; t.gross+=c.gross; t.taxes+=c.taxes; t.net+=c.net; t.sales+=c.sales; t.tips+=c.tips; return t;
@@ -4810,7 +4968,7 @@ function renderPay(){
     const c=computeShift(s); t.net+=c.net; t.gross+=c.gross; t.hours+=c.hours; t.finalTips+=c.finalTips; t.taxes+=c.taxes; t.sales+=c.sales; t.tips+=c.tips; t.shifts++; return t;
   }, {net:0,gross:0,hours:0,finalTips:0,taxes:0,sales:0,tips:0,shifts:0});
   ytd.tipRate = ytd.sales > 0 ? Math.round(ytd.tips/ytd.sales*1000)/10 : null;
-  let html = `<div class="card">
+  let html = payClockHTML() + `<div class="card">
     <button onclick="App.payToggleYtd()" style="display:flex;justify-content:space-between;align-items:center;width:100%;background:none;border:none;cursor:pointer;padding:0">
       <span style="font-size:14px;font-weight:600;color:var(--ink)">${yr} year to date</span>
       <span style="font-family:var(--mono);font-size:13px;color:var(--sub)">${ui.payYtdOpen?"▾ hide":money(ytd.net)+" net ▸"}</span>
@@ -4848,53 +5006,25 @@ function renderPay(){
     </div>
   </div>`;
 
-  // add-shift form (collapsed by default)
-  if (!ui.payFormOpen){
-    html += `<button class="btn ink" style="margin-bottom:12px" onclick="App.payFormOpen()">+ Log a shift</button>`;
-  } else {
-  html += `<div class="card" style="border-left:4px solid var(--ink)">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-      <span class="lbl" style="margin:0">Log a shift</span>
-      <button onclick="App.payFormClose()" style="background:none;border:none;color:var(--sub);font-size:13px;cursor:pointer">cancel</button>
-    </div>
-    <div style="display:flex;gap:8px;margin:6px 0 8px">
-      <select id="pRole"><option value="server">Server ($2.13/hr)</option><option value="supervisor">Supervisor ($15/hr)</option></select>
-      <input type="date" id="pDate" value="${defaultShiftDate}" min="${startIso}" max="${end}">
-    </div>
-    <div class="seg" style="margin-bottom:8px">
-      <button class="${ui.payHoursMode!=="time"?"on":""}" onclick="App.payHoursMode('direct')">Enter hours</button>
-      <button class="${ui.payHoursMode==="time"?"on":""}" onclick="App.payHoursMode('time')">Enter in/out</button>
-    </div>
-    ${ui.payHoursMode==="time" ? `
-      <div style="display:flex;gap:8px;margin-bottom:8px">
-        <div style="flex:1"><div class="lbl">Clock in</div><input type="time" id="pIn"></div>
-        <div style="flex:1"><div class="lbl">Clock out</div><input type="time" id="pOut"></div>
-      </div>` : `
-      <div class="lbl">Hours worked</div>
-      <input class="mono" type="number" inputmode="decimal" id="pHours" placeholder="8" style="margin-bottom:8px">`}
-    <div style="display:flex;gap:8px;margin-bottom:10px">
-      <div style="flex:1"><div class="lbl">Sales ($)</div><input class="mono" type="number" inputmode="decimal" id="pSales" placeholder="1200"></div>
-      <div style="flex:1"><div class="lbl">Tips ($)</div><input class="mono" type="number" inputmode="decimal" id="pTips" placeholder="300"></div>
-    </div>
-    <div style="font-family:var(--mono);font-size:11px;color:var(--sub);margin-bottom:10px">auto: tip-out 2% of sales · taxes 20% of gross</div>
-    <button class="btn ink" onclick="App.addShift()">Add shift</button>
-  </div>`;
-  }
+  // add/edit form (collapsed by default)
+  html += ui.shiftForm ? shiftFormHTML() : `<button class="btn ink" style="margin-bottom:12px" onclick="App.payFormOpen()">+ Log a shift</button>`;
 
   // shift list
   shifts.forEach(s=>{
     const c = computeShift(s);
     html += `<div class="card" style="padding:12px 14px">
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <div><span style="font-weight:700">${s.role==="supervisor"?"Supervisor":"Server"}</span>
-          <span style="font-family:var(--mono);font-size:12px;color:var(--sub)"> · ${shortDate(s.date)} · ${c.hours}h</span></div>
+        <div><span style="font-weight:700">${ROLE_NAME(s.role)}</span>
+          <span style="font-family:var(--mono);font-size:12px;color:var(--sub)"> · ${shortDate(s.date)} · ${c.hours}h${s.in && s.out ? `<br>${fmtClock(s.in)} – ${fmtClock(s.out)}` : ""}</span></div>
         <span style="font-family:var(--mono);font-weight:700;color:var(--pull)">${money(c.net)}</span>
       </div>
       <div style="font-family:var(--mono);font-size:11px;color:var(--sub);margin-top:6px;line-height:1.7">
-        hourly ${money(c.hourly)} · sales ${money(c.sales)} · tips ${money(c.tips)}${c.tipRate!=null?` <b style="color:${c.tipRate>=20?"#2B8A3E":c.tipRate>=15?"var(--ink)":"#E8590C"}">(${c.tipRate}%)</b>`:""} − tip-out ${money(c.tipout)} = ${money(c.finalTips)}<br>
+        hourly ${money(c.hourly)} · sales ${money(c.sales)} · tips ${money(c.tips)}${c.grat ? ` incl. ${money(c.grat)} grats` : ""}${c.tipRate!=null?` <b style="color:${c.tipRate>=20?"#2B8A3E":c.tipRate>=15?"var(--ink)":"#E8590C"}">(${c.tipRate}%)</b>`:""} − tip-out ${money(c.tipout)} = ${money(c.finalTips)}<br>
         gross ${money(c.gross)} − tax ${money(c.taxes)} = <b style="color:var(--ink)">net ${money(c.net)}</b>
       </div>
-      <div style="text-align:right;margin-top:6px">${delBtn("shift-"+s.id, `App.delShift('${s.id}')`)}</div>
+      ${s.notes ? `<div style="font-size:13px;line-height:1.4;margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere">${esc(s.notes)}</div>` : ""}
+      ${s.receipts?.length ? `<div style="display:flex;gap:8px;overflow-x:auto;margin-top:10px">${receiptThumbs(s.receipts)}</div>` : ""}
+      <div style="display:flex;justify-content:flex-end;gap:16px;align-items:center;margin-top:6px"><button class="linkbtn" style="font-size:13px" onclick="App.shiftEdit('${s.id}')">${s.receipts?.length ? "edit" : "edit / add receipt"}</button>${delBtn("shift-"+s.id, `App.delShift('${s.id}')`)}</div>
     </div>`;
   });
   if (!shifts.length) html += `<div class="card muted">No shifts logged for this period yet.</div>`;
@@ -5271,9 +5401,9 @@ function renderSettings(){
     ${setRow("School", "Classes, assignments, grades & study log", !!s.schoolEnabled, "App.toggleSchoolFeature()")}
     ${setRow("AI assistant", "Ask questions or add tasks by voice or text — replaces the title", !!s.aiEnabled, "App.toggleAiFeature()")}
   </div>
-  ${s.aiEnabled ? `<div class="card" id="aiSettings">
-    <div class="lbl" style="margin-bottom:8px">Assistant</div>
-    <div style="font-size:13px;color:var(--sub);margin-bottom:8px;line-height:1.45">Uses Google Gemini's free tier. Paste a key from AI Studio (personal Google account). On the free tier Google may use your questions, and the app data the assistant looks up, to improve its products.</div>
+  ${s.aiEnabled || s.payEnabled ? `<div class="card" id="aiSettings">
+    <div class="lbl" style="margin-bottom:8px">Assistant & receipt reading</div>
+    <div style="font-size:13px;color:var(--sub);margin-bottom:8px;line-height:1.45">Uses Google Gemini's free tier. Paste a key from AI Studio (personal Google account). On the free tier Google may use your questions, the app data the assistant looks up, and receipt photos it reads, to improve its products.</div>
     <div class="lbl">Gemini API key</div>
     <input id="aiKey" class="mono" value="${esc(s.aiKey || "")}" placeholder="paste your key" autocomplete="off" autocapitalize="off" spellcheck="false" onchange="App.setAiKey(this.value)" style="margin-bottom:8px">
     <div class="lbl">Model</div>
@@ -6084,6 +6214,7 @@ function afterRender(){
   const cs = $("#clsSearch");
   if (cs && ui.focusClassSearch){ cs.focus(); ui.focusClassSearch=false; }
   initMaps();
+  receiptPaint();
   initSwipe();
   progWakeSync();
   pbInitDrag();
@@ -7075,33 +7206,131 @@ window.App = {
 
   // pay
   payNav(startIso){ ui.payPeriod = payPeriodStart(startIso); render(); },
-  payHoursMode(m){ ui.payHoursMode = m; render(); },
+  payHoursMode(m){ if (!ui.shiftForm) return; ui.shiftForm.mode = m; shiftFormKeep(); render(); },
   payToggleYtd(){ ui.payYtdOpen = !ui.payYtdOpen; render(); },
-  payFormOpen(){ ui.payFormOpen = true; render(); },
-  payFormClose(){ ui.payFormOpen = false; render(); },
+  payFormOpen(){
+    const p = ui.payPeriod || payPeriodStart(todayISO());
+    ui.shiftForm = shiftFormNew(payPeriodStart(todayISO()) === p ? todayISO() : p); shiftFormKeep(); render();
+  },
+  payFormClose(){ const f = ui.shiftForm; ui.shiftForm = null; shiftFormKeep(); if (f) receiptDrop(f.added); render(); },
+  shiftSet(k, v){ const f = ui.shiftForm; if (!f) return; f[k] = v; if (k === "date") f.dateSet = true; shiftFormKeep(); },
+  shiftEdit(id){
+    const s = data.shifts.find(x => x.id === id); if (!s) return;
+    if (ui.shiftForm) receiptDrop(ui.shiftForm.added);
+    ui.shiftForm = shiftFormFrom(s); shiftFormKeep(); render(); $("#shiftForm")?.scrollIntoView({ block: "start" });
+  },
   addShift(){
-    const role = $("#pRole").value;
+    const f = ui.shiftForm; if (!f) return;
+    if (ui.receiptBusy){ toast("Still reading the receipt — one moment", true); return; }
     let hours;
-    if (ui.payHoursMode==="time"){
-      hours = hoursBetween($("#pIn").value, $("#pOut").value);
-      if (hours==null){ toast("Enter both clock in and clock out", true); return; }
+    if (f.mode === "time"){
+      hours = hoursBetween(f.in, f.out);
+      if (hours == null){ toast("Enter both clock in and clock out", true); return; }
     } else {
-      hours = parseFloat($("#pHours").value);
-      if (!(hours>0)){ toast("Enter hours worked", true); return; }
+      hours = parseFloat(f.hours);
+      if (!(hours > 0)){ toast("Enter hours worked", true); return; }
     }
-    const date = $("#pDate").value;
-    if (!date){ toast("Pick a date", true); return; }
-    const shift = {
-      id: uid(), date, periodStart: payPeriodStart(date), role,
-      hours, sales: parseFloat($("#pSales").value)||0, tips: parseFloat($("#pTips").value)||0
-    };
-    data.shifts.push(shift);
+    if (!f.date){ toast("Pick a date", true); return; }
+    const old = f.id && data.shifts.find(x => x.id === f.id);
+    const shift = { ...(old || {}), id: old ? old.id : uid(), date: f.date, periodStart: payPeriodStart(f.date), role: f.role, hours,
+      sales: parseFloat(f.sales) || 0, tips: parseFloat(f.tips) || 0, grat: parseFloat(f.grat) || 0, notes: f.notes.trim(), receipts: [...f.receipts] };
+    if (f.mode === "time"){ shift.in = f.in; shift.out = f.out; } else { delete shift.in; delete shift.out; delete shift.clocked; }
+    if (old) data.shifts[data.shifts.indexOf(old)] = shift; else data.shifts.push(shift);
+    receiptDrop(f.removed);
     // jump the view to the period the shift actually lands in, so it's always visible after saving
     ui.payPeriod = shift.periodStart;
-    ui.payFormOpen = false;
-    save(); toast("Shift added \u2713"); render();
+    ui.shiftForm = null; shiftFormKeep();
+    save(); toast(old ? "Shift saved ✓" : "Shift added ✓"); render();
   },
-  delShift(id){ if(!confirmDel("shift-"+id))return; data.shifts=data.shifts.filter(s=>s.id!==id); save(); toast("Shift deleted"); render(); },
+  delShift(id){
+    if (!confirmDel("shift-"+id)) return;
+    receiptDrop(data.shifts.find(s => s.id === id)?.receipts);
+    if (ui.shiftForm?.id === id){ receiptDrop(ui.shiftForm.added); ui.shiftForm = null; shiftFormKeep(); }
+    data.shifts = data.shifts.filter(s => s.id !== id); save(); toast("Shift deleted"); render();
+  },
+  // time clock
+  payRole(r){ data.settings.payRole = r; save(); render(); },
+  clockIn(){ if (data.payClock) return; data.payClock = { role: data.settings.payRole || "server", at: Date.now() }; save(); toast(`Clocked in at ${fmtClock(hhmm(data.payClock.at))}`); render(); },
+  clockFix(t){
+    const c = data.payClock; if (!c || !t || t === hhmm(c.at)) return;
+    const [h, m] = t.split(":").map(Number), d = new Date(); d.setHours(h, m, 0, 0);
+    if (d.getTime() > Date.now()) d.setDate(d.getDate() - 1);   // later than now means last night
+    c.at = d.getTime(); save(); render();
+  },
+  clockCancel(){ if (!confirmDel("clock-cancel")) return; delete data.payClock; save(); toast("Clock-in cancelled"); render(); },
+  clockOut(){
+    const c = data.payClock; if (!c) return;
+    const now = Date.now(), date = isoFromDate(new Date(c.at));
+    if (ui.shiftForm) receiptDrop(ui.shiftForm.added);
+    delete data.payClock;
+    if (now - c.at > 16 * 3600e3){   // forgot to clock out: don't log a made-up number of hours
+      ui.shiftForm = { ...shiftFormNew(date), role: c.role, mode: "time", in: hhmm(c.at), clocked: true };
+      toast("That's over 16 hours — enter when you actually left", true);
+    } else {   // hours are saved right away; the form then adds the numbers, receipt and notes
+      const s = { id: uid(), date, periodStart: payPeriodStart(date), role: c.role, in: hhmm(c.at), out: hhmm(now), clocked: true, hours: 0, sales: 0, tips: 0, grat: 0, notes: "", receipts: [] };
+      s.hours = hoursBetween(s.in, s.out); data.shifts.push(s);
+      ui.shiftForm = shiftFormFrom(s); ui.payPeriod = s.periodStart;
+      toast(`Clocked out — ${s.hours}h saved`);
+    }
+    shiftFormKeep(); save(); render(); $("#shiftForm")?.scrollIntoView({ block: "start" });
+  },
+  // receipts
+  async receiptAdd(files){
+    const f = ui.shiftForm; if (!f || !files.length) return;
+    let n = 0;
+    for (const file of files){
+      try {
+        const img = await receiptShrink(file), id = uid();
+        await receiptPut(id, img);
+        if (ui.shiftForm !== f){ receiptDrop([id]); return; }
+        f.receipts.push(id); f.added.push(id); n++;
+      } catch(e){ toast("Couldn't save that photo", true); }
+    }
+    if (!n) return;
+    try { navigator.storage?.persist?.(); } catch(e){}
+    shiftFormKeep(); render();
+    if ((data.settings.aiKey || "").trim()) App.receiptRead();
+  },
+  async receiptRead(){
+    const f = ui.shiftForm; if (!f || ui.receiptBusy) return;
+    ui.receiptBusy = true; f.read = null; render();
+    let read;
+    try {
+      const r = await receiptAsk(f.receipts);
+      read = r && Object.values(r).some(v => v != null) ? receiptMerge(f, r, todayISO()) : { error: "Couldn't find any shift numbers in that photo. Try again flat, close up and in good light, or type them in." };
+    } catch(e){ read = { error: aiErrorText(e) + " Your photo is saved; you can type the numbers in." }; }
+    ui.receiptBusy = false; f.read = read;
+    if (ui.shiftForm === f) shiftFormKeep();
+    if (ui.tab === "pay") render();
+  },
+  receiptUse(k){
+    const f = ui.shiftForm, d = f?.read?.differs.find(x => x.key === k); if (!d) return;
+    f[k] = String(d.value); f.read.differs = f.read.differs.filter(x => x !== d); f.read.filled.push(k); shiftFormKeep(); render();
+  },
+  receiptRemove(id){
+    const f = ui.shiftForm; if (!f) return;
+    f.receipts = f.receipts.filter(x => x !== id);
+    if (f.added.includes(id)){ f.added = f.added.filter(x => x !== id); receiptDrop([id]); } else f.removed.push(id);
+    if (!f.receipts.length) f.read = null;
+    shiftFormKeep(); render();
+  },
+  async receiptView(id){
+    const img = await receiptGet(id).catch(() => null); if (!img){ toast("That photo isn't on this phone", true); return; }
+    $("#receiptViewer")?.remove();
+    const el = document.createElement("div"); el.id = "receiptViewer"; el.setAttribute("role", "dialog"); el.setAttribute("aria-label", "Receipt photo");
+    el.style.cssText = "position:fixed;inset:0;z-index:60;background:#000;display:flex;flex-direction:column";
+    el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;padding:calc(8px + env(safe-area-inset-top)) 12px 8px"><button id="rvShare" style="background:none;border:none;color:#fff;font-size:15px;padding:10px">Save / share</button><span style="color:#aaa;font-size:12px">tap photo to zoom</span><button id="rvClose" style="background:none;border:none;color:#fff;font-size:15px;font-weight:700;padding:10px">Close</button></div><div style="flex:1;overflow:auto;-webkit-overflow-scrolling:touch"><img alt="Receipt" style="width:100%;display:block"></div>`;
+    const im = el.querySelector("img"); im.src = img;
+    im.onclick = () => { im.style.width = im.style.width === "100%" ? "230%" : "100%"; };
+    el.querySelector("#rvClose").onclick = () => el.remove();
+    el.querySelector("#rvShare").onclick = async () => {
+      const bin = atob(img.split(",")[1]), file = new File([Uint8Array.from(bin, c => c.charCodeAt(0))], "shift-receipt.jpg", { type: "image/jpeg" });
+      if (navigator.canShare?.({ files: [file] })) navigator.share({ files: [file] }).catch(() => {});
+      else { const a = document.createElement("a"); a.href = img; a.download = file.name; a.click(); }
+    };
+    document.body.appendChild(el);
+  },
+  setGroupGo(id){ ui.setOpen = { ...(ui.setOpen || {}), [id]: true }; App.tab("settings"); },
   togglePayFeature(){
     data.settings.payEnabled = !data.settings.payEnabled;
     if (!data.settings.payEnabled && ui.tab==="pay") ui.tab="settings";
@@ -7252,6 +7481,9 @@ window.App = {
     save(); render();
   },
 };
+
+// receipt photos
+for (const sel of ["#receiptCam", "#receiptPick"]) $(sel).addEventListener("change", e => { const fs = Array.from(e.target.files || []); e.target.value = ""; App.receiptAdd(fs); });
 
 // gpx upload
 $("#gpxFile").addEventListener("change", async e=>{
