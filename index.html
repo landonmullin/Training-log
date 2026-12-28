@@ -200,7 +200,7 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 107;
+const APP_VERSION = 108;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
 const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
@@ -4193,33 +4193,43 @@ function hoursBetween(inT, outT){
 }
 function fmtClock(t){ const [h, m] = String(t).split(":").map(Number); return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; }
 function fmtElapsed(ms){ const m = Math.max(0, Math.floor(ms / 60000)); return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`; }
-// what the model read off an end-of-shift report -> clean values (null = not on the receipt)
+// what the model read off end-of-shift reports -> one set of clean values (null = not on the receipt).
+// Tips and grats are separate lines on the report and are added together as tips.
 function receiptParse(text){
   let j; const m = String(text || "").match(/\{[\s\S]*\}/);
   try { j = JSON.parse(m[0]); } catch(e){ return null; }
   const num = v => { if (v == null || v === "") return null; const n = typeof v === "number" ? v : parseFloat(String(v).replace(/[$,\s]/g, "")); return Number.isFinite(n) && n >= 0 ? Math.round(n * 100) / 100 : null; };
-  const time = v => { const x = String(v || "").trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])?\.?m?\.?$/i); if (!x) return null;
-    let h = +x[1]; const mi = +x[2], ap = (x[3] || "").toLowerCase(); if (ap === "p" && h < 12) h += 12; if (ap === "a" && h === 12) h = 0;
-    return h < 24 && mi < 60 ? `${String(h).padStart(2, "0")}:${x[2]}` : null; };
-  const hrs = num(j.hours), grat = num(j.gratuity); let tips = num(j.tips);
-  if (j.tips_include_gratuity === true && tips != null && grat != null && tips >= grat) tips = Math.round((tips - grat) * 100) / 100;
-  return { date: /^\d{4}-\d{2}-\d{2}$/.test(String(j.date || "")) ? j.date : null, in: time(j.clock_in), out: time(j.clock_out),
-    hours: hrs > 0 && hrs <= 24 ? hrs : null, sales: num(j.net_sales), tips, grat };
+  const add = (a, b) => a == null ? b : b == null ? a : Math.round((a + b) * 100) / 100;
+  const out = { date: null, dates: [], sales: null, tips: null, tipLine: null, grat: null, count: 0, off: false }, seen = new Set();
+  for (const r of Array.isArray(j.reports) ? j.reports : [j]){
+    if (!r || typeof r !== "object") continue;
+    const net = num(r.net_revenues), tip = num(r.tips), grat = num(r.grats), date = /^\d{4}-\d{2}-\d{2}$/.test(String(r.date || "")) ? r.date : null;
+    if (net == null && tip == null && grat == null && !date) continue;
+    const id = [date, net, tip, grat].join("|"); if (seen.has(id)) continue; seen.add(id);   // same report photographed twice
+    const gross = num(r.gross_revenues), disc = num(r.discounts), tax = num(r.taxes), total = num(r.total);
+    if (net != null && gross != null && disc != null && Math.abs(gross - disc - net) > 0.02) out.off = true;
+    if (net != null && tax != null && tip != null && grat != null && total != null && Math.abs(net + tax + tip + grat + (num(r.service_charge) || 0) - total) > 0.02) out.off = true;
+    out.count++; out.sales = add(out.sales, net); out.tipLine = add(out.tipLine, tip); out.grat = add(out.grat, grat);
+    if (date && !out.dates.includes(date)) out.dates.push(date);
+  }
+  out.tips = add(out.tipLine, out.grat); out.date = out.dates.length === 1 ? out.dates[0] : null;
+  return out;
 }
-// put receipt values into the empty boxes of the shift form; anything already there is kept and reported
+// put receipt values into the shift form. Boxes that are empty or were filled by an earlier read get updated;
+// anything typed by hand is kept and reported
 function receiptMerge(f, r, today){
-  const filled = [], differs = [];
-  for (const k of ["sales", "tips", "grat"]){
+  const filled = [], differs = [], auto = f.auto = f.auto || {};
+  for (const k of ["sales", "tips"]){
     if (r[k] == null) continue;
-    if (f[k] === "" || f[k] == null){ f[k] = String(r[k]); filled.push(k); }
+    if (f[k] === "" || f[k] == null || f[k] === auto[k]){ f[k] = auto[k] = String(r[k]); filled.push(k); }
     else if (Math.abs(+f[k] - r[k]) > 0.004) differs.push({ key: k, value: r[k] });
   }
-  if (!f.clocked && !f.hours && !f.in && !f.out){
-    if (r.in && r.out){ f.mode = "time"; f.in = r.in; f.out = r.out; filled.push("hours"); }
-    else if (r.hours){ f.mode = "direct"; f.hours = String(r.hours); filled.push("hours"); }
+  let otherDay = null;
+  if (r.date && r.date !== f.date){
+    if (!f.id && !f.clocked && !f.live && !f.dateSet && r.date <= today && progDaysBetween(r.date, today) <= 60){ f.date = r.date; filled.push("date"); }
+    else otherDay = r.date;
   }
-  if (!f.id && !f.clocked && !f.dateSet && r.date && r.date !== f.date && r.date <= today && progDaysBetween(r.date, today) <= 60){ f.date = r.date; filled.push("date"); }
-  return { filled, differs };
+  return { filled, differs, otherDay, grat: r.grat || 0, tipLine: r.tipLine || 0, count: r.count, off: r.off };
 }
 // @food-core-end
 // ----- food: view-only day card, calendar card, Cronometer sync -----
@@ -4855,20 +4865,18 @@ async function receiptShrink(file){
     return c.toDataURL("image/jpeg", 0.82);
   } finally { URL.revokeObjectURL(url); }
 }
-const RECEIPT_PROMPT = () => `You read end-of-shift server reports (checkout / cash-out receipts) from restaurant point-of-sale systems. Today is ${todayISO()}. The photos are one report, possibly in several pieces. Copy only what is printed; use null for anything missing or unreadable, and never estimate or calculate.
-net_sales: net sales (after discounts, before tax). If only one sales total is printed, use it.
-tips: total tips for the shift, card plus cash or declared, NOT counting automatic gratuity.
-gratuity: automatic gratuity, auto-grat, service charge or large-party gratuity total.
-tips_include_gratuity: true only if the printed tips figure you copied already contains that gratuity.
-date: business date, YYYY-MM-DD. clock_in, clock_out: HH:MM in 24-hour time. hours: decimal hours worked.`;
-const RECEIPT_SCHEMA = { type: "OBJECT", properties: {
-  date: { type: "STRING", nullable: true }, clock_in: { type: "STRING", nullable: true }, clock_out: { type: "STRING", nullable: true },
-  hours: { type: "NUMBER", nullable: true }, net_sales: { type: "NUMBER", nullable: true }, tips: { type: "NUMBER", nullable: true },
-  gratuity: { type: "NUMBER", nullable: true }, tips_include_gratuity: { type: "BOOLEAN", nullable: true } } };
+const RECEIPT_PROMPT = () => `You read "SERVER SALES" end-of-shift reports from a restaurant point-of-sale system. Today is ${todayISO()}. A report is long, so a photo may cut off its top or bottom, and one report may be spread over several photos: return it once. Return separate entries only for reports that are clearly different.
+Copy the numbers exactly as printed. Use null for a line that is cut off or unreadable. Never estimate or calculate a number.
+Labels sit on the left and amounts on the right; the paper is often curved or tilted, so an amount can look slightly higher or lower than its label. Match them by order, not height. Ignore faint text showing through from other slips behind the report.
+From the SALES SUMMARY section, in printed order: gross_revenues, discounts, net_revenues ("Net Revenues"), taxes, tips ("Tips"), grats ("Grats"), service_charge, total.
+date: the date on the "From:" line as YYYY-MM-DD, or the date at the very top if "From:" is cut off.`;
+const RECEIPT_SCHEMA = { type: "OBJECT", required: ["reports"], properties: { reports: { type: "ARRAY", items: { type: "OBJECT", properties: {
+  date: { type: "STRING", nullable: true },
+  ...Object.fromEntries(["gross_revenues", "discounts", "net_revenues", "taxes", "tips", "grats", "service_charge", "total"].map(k => [k, { type: "NUMBER", nullable: true }])) } } } } };
 async function receiptAsk(ids){
   const imgs = (await Promise.all(ids.map(receiptGet))).filter(Boolean);
   if (!imgs.length) return null;
-  const res = await aiCall([{ role: "user", parts: [...imgs.map(d => ({ inlineData: { mimeType: "image/jpeg", data: d.split(",")[1] } })), { text: "Read this report." }] }],
+  const res = await aiCall([{ role: "user", parts: [...imgs.map(d => ({ inlineData: { mimeType: "image/jpeg", data: d.split(",")[1] } })), { text: "Read the report." }] }],
     { timeout: 60000, body: { systemInstruction: { parts: [{ text: RECEIPT_PROMPT() }] }, generationConfig: { responseMimeType: "application/json", responseSchema: RECEIPT_SCHEMA } } });
   return receiptParse((res.candidates?.[0]?.content?.parts || []).filter(p => !p.thought).map(p => p.text || "").join(""));
 }
@@ -4876,11 +4884,11 @@ async function receiptAsk(ids){
 const SHIFT_FORM_KEY = "ftrack-shift-form";
 const ROLE_NAME = r => r === "supervisor" ? "Manager" : "Server";
 function shiftFormKeep(){ try { ui.shiftForm ? localStorage.setItem(SHIFT_FORM_KEY, JSON.stringify(ui.shiftForm)) : localStorage.removeItem(SHIFT_FORM_KEY); } catch(e){} }
-function shiftFormNew(date){ return { id: null, role: data.settings.payRole || "server", date, mode: "direct", hours: "", in: "", out: "", sales: "", tips: "", grat: "", notes: "", receipts: [], added: [], removed: [] }; }
+function shiftFormNew(date){ return { id: null, role: data.settings.payRole || "server", date, mode: "direct", hours: "", in: "", out: "", sales: "", tips: "", notes: "", receipts: [], added: [], removed: [] }; }
 function shiftFormFrom(s){
   const v = x => x ? String(x) : "";
   return { id: s.id, role: s.role, date: s.date, mode: s.in && s.out ? "time" : "direct", hours: v(s.hours), in: s.in || "", out: s.out || "", clocked: !!s.clocked,
-    sales: v(s.sales), tips: v(s.tips), grat: v(s.grat), notes: s.notes || "", receipts: [...(s.receipts || [])], added: [], removed: [] };
+    sales: v(s.sales), tips: v(Math.round(((+s.tips || 0) + (+s.grat || 0)) * 100) / 100), notes: s.notes || "", receipts: [...(s.receipts || [])], added: [], removed: [] };
 }
 function hhmm(ms){ const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; }
 function receiptThumbs(ids, editable){
@@ -4903,16 +4911,18 @@ function payClockHTML(){
   return `<div class="card" id="payClock" style="border-left:4px solid #2B8A3E">
     <div style="display:flex;justify-content:space-between;align-items:baseline"><b>On the clock · ${ROLE_NAME(c.role)}</b><span id="clockRun" style="font-family:var(--mono);font-weight:700;font-size:20px;color:#2B8A3E">${fmtElapsed(Date.now() - c.at)}</span></div>
     <div style="display:flex;align-items:center;gap:8px;margin:8px 0 10px;font-size:13px;color:var(--sub)"><label for="clockAt">Clocked in at</label><input type="time" id="clockAt" value="${hhmm(c.at)}" onblur="App.clockFix(this.value)" style="width:auto;padding:6px 8px"></div>
+    ${c.draft ? `<div style="font-size:13px;line-height:1.45;margin-bottom:10px;padding:8px 10px;background:var(--paper);border-radius:8px"><b>Ready for clock-out:</b> sales ${money(+c.draft.sales)} · tips ${money(+c.draft.tips)}${c.draft.receipts.length ? ` · ${c.draft.receipts.length} receipt${c.draft.receipts.length > 1 ? "s" : ""}` : ""}${c.draft.notes ? " · notes" : ""}</div>` : ""}
+    ${ui.shiftForm?.live ? "" : `<button class="btn" style="background:transparent;border:1px solid var(--ink);color:var(--ink);margin-bottom:8px" onclick="App.clockReceipt()">${c.draft ? "Edit receipt & notes" : "Add receipt or notes"}</button>`}
     <button class="btn ink" onclick="App.clockOut()">Clock out</button>
     <div style="text-align:center;margin-top:8px">${delBtn("clock-cancel", "App.clockCancel()", "cancel this clock-in", "tap again to cancel")}</div></div>`;
 }
 function shiftFormHTML(){
-  const f = ui.shiftForm, NAMES = { sales: "sales", tips: "tips", grat: "grats", hours: "hours", date: "date" };
+  const f = ui.shiftForm, NAMES = { sales: "sales", tips: "tips", date: "date" };
   const box = (k, label, ph) => `<div style="flex:1;min-width:0"><div class="lbl">${label}</div><input class="mono" type="number" inputmode="decimal" id="p_${k}" value="${esc(f[k])}" placeholder="${ph}" oninput="App.shiftSet('${k}',this.value)"></div>`;
   const rd = f.read, key = !!(data.settings.aiKey || "").trim();
   return `<div class="card" id="shiftForm" style="border-left:4px solid var(--ink);scroll-margin-top:84px">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-      <span class="lbl" style="margin:0">${f.id ? "Edit shift" : "Log a shift"}</span>
+      <span class="lbl" style="margin:0">${f.live ? "Tonight's receipt & notes" : f.id ? "Edit shift" : "Log a shift"}</span>
       <button onclick="App.payFormClose()" style="background:none;border:none;color:var(--sub);font-size:13px;cursor:pointer;padding:8px">cancel</button>
     </div>
     <div class="lbl">Receipt report</div>
@@ -4924,11 +4934,11 @@ function shiftFormHTML(){
     </div>
     <div id="receiptMsg" role="status" style="font-size:12px;line-height:1.45;color:var(--sub);margin-bottom:10px">${ui.receiptBusy ? "Reading the receipt…"
       : rd?.error ? `<span style="color:var(--danger)">${esc(rd.error)}</span>`
-      : rd ? `${rd.filled.length ? `<b style="color:var(--ink)">Filled from the receipt: ${rd.filled.map(k => NAMES[k]).join(", ")}.</b> Check them before saving.` : rd.differs.length ? "" : "Nothing new to fill in."}${rd.differs.map(d => ` <span style="display:block;margin-top:4px">Receipt says ${NAMES[d.key]} ${money(d.value)}, you have ${money(+f[d.key])}. <button class="linkbtn" style="font-size:12px;padding:0" onclick="App.receiptUse('${d.key}')">use receipt</button></span>`).join("")}`
-      : key ? "Google Gemini reads the photo and fills in the numbers. On its free tier, Google may use what you send to improve its products."
+      : rd ? `${rd.filled.length ? `<b style="color:var(--ink)">Filled from the receipt: ${rd.filled.map(k => NAMES[k]).join(", ")}.</b>${rd.filled.includes("tips") && rd.grat ? ` Tips ${money(rd.tipLine)} + grats ${money(rd.grat)}.` : ""}${rd.count > 1 ? ` Added ${rd.count} reports together.` : ""} Check them before saving.` : rd.differs.length ? "" : "Nothing new to fill in."}${rd.differs.map(d => ` <span style="display:block;margin-top:4px">Receipt says ${NAMES[d.key]} ${money(d.value)}, you have ${money(+f[d.key])}. <button class="linkbtn" style="font-size:12px;padding:0" onclick="App.receiptUse('${d.key}')">use receipt</button></span>`).join("")}${rd.off ? `<span style="display:block;margin-top:4px;color:var(--danger)">The numbers I read don't add up to the receipt's own total, so one may be misread. Please check them.</span>` : ""}${rd.otherDay ? `<span style="display:block;margin-top:4px;color:var(--danger)">This receipt is dated ${shortDate(rd.otherDay)}, but the shift is ${shortDate(f.date)}.</span>` : ""}`
+      : key ? "Google Gemini reads the photo and fills in sales and tips. On its free tier, Google may use what you send to improve its products."
       : `Photos are saved either way. To fill in the numbers automatically, add a free Gemini key in <button class="linkbtn" style="font-size:12px;padding:0" onclick="App.setGroupGo('feat')">Settings › Features</button>.`}
       ${key && f.receipts.length && !ui.receiptBusy ? `<button class="linkbtn" style="font-size:12px;padding:0;margin-left:4px" onclick="App.receiptRead()">read again</button>` : ""}</div>
-    <div style="display:flex;gap:8px;margin:6px 0 8px">
+    ${f.live ? "" : `<div style="display:flex;gap:8px;margin:6px 0 8px">
       <select id="pRole" onchange="App.shiftSet('role',this.value)"><option value="server" ${f.role==="server"?"selected":""}>Server ($2.13/hr)</option><option value="supervisor" ${f.role==="supervisor"?"selected":""}>Manager ($15/hr)</option></select>
       <input type="date" id="pDate" value="${f.date}" onchange="App.shiftSet('date',this.value)">
     </div>
@@ -4939,12 +4949,12 @@ function shiftFormHTML(){
     ${f.mode==="time" ? `<div style="display:flex;gap:8px;margin-bottom:8px">
         <div style="flex:1"><div class="lbl">Clock in</div><input type="time" id="pIn" value="${f.in}" onchange="App.shiftSet('in',this.value)"></div>
         <div style="flex:1"><div class="lbl">Clock out</div><input type="time" id="pOut" value="${f.out}" onchange="App.shiftSet('out',this.value)"></div></div>`
-      : `<div style="margin-bottom:8px">${box("hours", "Hours worked", "8")}</div>`}
-    <div style="display:flex;gap:8px;margin-bottom:8px">${box("sales", "Sales ($)", "1200")}${box("tips", "Tips ($)", "300")}${box("grat", "Grats ($)", "0")}</div>
+      : `<div style="margin-bottom:8px">${box("hours", "Hours worked", "8")}</div>`}`}
+    <div style="display:flex;gap:8px;margin-bottom:8px">${box("sales", "Sales ($)", "1200")}${box("tips", "Tips + grats ($)", "300")}</div>
     <div class="lbl">Notes</div>
     <textarea id="pNotes" rows="3" placeholder="Section, big parties, anything worth remembering" oninput="App.shiftSet('notes',this.value)" style="margin-bottom:8px">${esc(f.notes)}</textarea>
     <div style="font-family:var(--mono);font-size:11px;color:var(--sub);margin-bottom:10px">auto: tip-out 2% of sales · taxes 20% of gross</div>
-    <button class="btn ink" onclick="App.addShift()">${f.id ? "Save changes" : "Add shift"}</button>
+    <button class="btn ink" onclick="App.addShift()">${f.live ? "Save for clock-out" : f.id ? "Save changes" : "Add shift"}</button>
   </div>`;
 }
 setInterval(() => { const el = document.querySelector("#clockRun"); if (el && data.payClock) el.textContent = fmtElapsed(Date.now() - data.payClock.at); }, 10000);
@@ -5015,11 +5025,11 @@ function renderPay(){
     html += `<div class="card" style="padding:12px 14px">
       <div style="display:flex;justify-content:space-between;align-items:center">
         <div><span style="font-weight:700">${ROLE_NAME(s.role)}</span>
-          <span style="font-family:var(--mono);font-size:12px;color:var(--sub)"> · ${shortDate(s.date)} · ${c.hours}h${s.in && s.out ? `<br>${fmtClock(s.in)} – ${fmtClock(s.out)}` : ""}</span></div>
+          <span style="font-family:var(--mono);font-size:12px;color:var(--sub)"> · ${shortDate(s.date)} · ${c.hours ? c.hours + "h" : `<b style="color:#E8590C">hours not added</b>`}${s.in && s.out ? `<br>${fmtClock(s.in)} – ${fmtClock(s.out)}` : ""}</span></div>
         <span style="font-family:var(--mono);font-weight:700;color:var(--pull)">${money(c.net)}</span>
       </div>
       <div style="font-family:var(--mono);font-size:11px;color:var(--sub);margin-top:6px;line-height:1.7">
-        hourly ${money(c.hourly)} · sales ${money(c.sales)} · tips ${money(c.tips)}${c.grat ? ` incl. ${money(c.grat)} grats` : ""}${c.tipRate!=null?` <b style="color:${c.tipRate>=20?"#2B8A3E":c.tipRate>=15?"var(--ink)":"#E8590C"}">(${c.tipRate}%)</b>`:""} − tip-out ${money(c.tipout)} = ${money(c.finalTips)}<br>
+        hourly ${money(c.hourly)} · sales ${money(c.sales)} · tips ${money(c.tips)}${c.tipRate!=null?` <b style="color:${c.tipRate>=20?"#2B8A3E":c.tipRate>=15?"var(--ink)":"#E8590C"}">(${c.tipRate}%)</b>`:""} − tip-out ${money(c.tipout)} = ${money(c.finalTips)}<br>
         gross ${money(c.gross)} − tax ${money(c.taxes)} = <b style="color:var(--ink)">net ${money(c.net)}</b>
       </div>
       ${s.notes ? `<div style="font-size:13px;line-height:1.4;margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere">${esc(s.notes)}</div>` : ""}
@@ -7222,8 +7232,15 @@ window.App = {
   addShift(){
     const f = ui.shiftForm; if (!f) return;
     if (ui.receiptBusy){ toast("Still reading the receipt — one moment", true); return; }
+    if (f.live){   // still on the clock: keep it with the running shift until clock-out
+      if (!data.payClock) return;
+      data.payClock.draft = { sales: f.sales, tips: f.tips, auto: f.auto, notes: f.notes.trim(), receipts: [...f.receipts] };
+      receiptDrop(f.removed); ui.shiftForm = null; shiftFormKeep(); save(); toast("Saved — clock out when you're done"); render(); window.scrollTo(0, 0); return;
+    }
     let hours;
-    if (f.mode === "time"){
+    const money$ = +f.sales > 0 || +f.tips > 0;   // the receipt can go in before the hours are known
+    if (money$ && (f.mode === "time" ? !f.in && !f.out : f.hours === "")) hours = 0;
+    else if (f.mode === "time"){
       hours = hoursBetween(f.in, f.out);
       if (hours == null){ toast("Enter both clock in and clock out", true); return; }
     } else {
@@ -7233,8 +7250,9 @@ window.App = {
     if (!f.date){ toast("Pick a date", true); return; }
     const old = f.id && data.shifts.find(x => x.id === f.id);
     const shift = { ...(old || {}), id: old ? old.id : uid(), date: f.date, periodStart: payPeriodStart(f.date), role: f.role, hours,
-      sales: parseFloat(f.sales) || 0, tips: parseFloat(f.tips) || 0, grat: parseFloat(f.grat) || 0, notes: f.notes.trim(), receipts: [...f.receipts] };
-    if (f.mode === "time"){ shift.in = f.in; shift.out = f.out; } else { delete shift.in; delete shift.out; delete shift.clocked; }
+      sales: parseFloat(f.sales) || 0, tips: parseFloat(f.tips) || 0, notes: f.notes.trim(), receipts: [...f.receipts] };
+    delete shift.grat;   // older entries kept it apart; it is part of tips now
+    if (f.mode === "time" && f.in && f.out){ shift.in = f.in; shift.out = f.out; } else { delete shift.in; delete shift.out; delete shift.clocked; }
     if (old) data.shifts[data.shifts.indexOf(old)] = shift; else data.shifts.push(shift);
     receiptDrop(f.removed);
     // jump the view to the period the shift actually lands in, so it's always visible after saving
@@ -7257,19 +7275,37 @@ window.App = {
     if (d.getTime() > Date.now()) d.setDate(d.getDate() - 1);   // later than now means last night
     c.at = d.getTime(); save(); render();
   },
-  clockCancel(){ if (!confirmDel("clock-cancel")) return; delete data.payClock; save(); toast("Clock-in cancelled"); render(); },
+  clockReceipt(){
+    const c = data.payClock; if (!c) return;
+    if (ui.shiftForm) receiptDrop(ui.shiftForm.added);
+    const d = c.draft || {};
+    ui.shiftForm = { ...shiftFormNew(isoFromDate(new Date(c.at))), role: c.role, live: true, sales: d.sales || "", tips: d.tips || "", auto: d.auto, notes: d.notes || "", receipts: [...(d.receipts || [])] };
+    shiftFormKeep(); render(); $("#shiftForm")?.scrollIntoView({ block: "start" });
+  },
+  clockCancel(){
+    if (!confirmDel("clock-cancel")) return;
+    receiptDrop(data.payClock?.draft?.receipts);
+    if (ui.shiftForm?.live){ receiptDrop(ui.shiftForm.added); ui.shiftForm = null; shiftFormKeep(); }
+    delete data.payClock; save(); toast("Clock-in cancelled"); render(); },
   clockOut(){
     const c = data.payClock; if (!c) return;
     const now = Date.now(), date = isoFromDate(new Date(c.at));
-    if (ui.shiftForm) receiptDrop(ui.shiftForm.added);
+    let f = ui.shiftForm;
+    if (f && !f.live){ receiptDrop(f.added); f = null; }
+    const d = f || c.draft || { sales: "", tips: "", notes: "", receipts: [] };   // receipt and notes entered before clocking out
+    if (f) receiptDrop(f.removed);
     delete data.payClock;
     if (now - c.at > 16 * 3600e3){   // forgot to clock out: don't log a made-up number of hours
-      ui.shiftForm = { ...shiftFormNew(date), role: c.role, mode: "time", in: hhmm(c.at), clocked: true };
+      const nf = { ...shiftFormNew(date), role: c.role, mode: "time", in: hhmm(c.at), clocked: true, sales: d.sales, tips: d.tips, auto: d.auto, notes: d.notes, receipts: [...d.receipts], added: [...d.receipts] };
+      ui.shiftForm = f ? Object.assign(f, nf, { live: false }) : nf;
       toast("That's over 16 hours — enter when you actually left", true);
     } else {   // hours are saved right away; the form then adds the numbers, receipt and notes
-      const s = { id: uid(), date, periodStart: payPeriodStart(date), role: c.role, in: hhmm(c.at), out: hhmm(now), clocked: true, hours: 0, sales: 0, tips: 0, grat: 0, notes: "", receipts: [] };
+      const s = { id: uid(), date, periodStart: payPeriodStart(date), role: c.role, in: hhmm(c.at), out: hhmm(now), clocked: true, hours: 0, sales: parseFloat(d.sales) || 0, tips: parseFloat(d.tips) || 0, notes: d.notes.trim(), receipts: [...d.receipts] };
       s.hours = hoursBetween(s.in, s.out); data.shifts.push(s);
-      ui.shiftForm = shiftFormFrom(s); ui.payPeriod = s.periodStart;
+      // numbers already in: done. Otherwise (or while a receipt is still being read) the form stays open for them
+      const auto = d.auto, open = ui.receiptBusy || !(s.sales || s.tips);
+      ui.shiftForm = !open ? null : f ? Object.assign(f, shiftFormFrom(s), { live: false, auto }) : shiftFormFrom(s);
+      ui.payPeriod = s.periodStart;
       toast(`Clocked out — ${s.hours}h saved`);
     }
     shiftFormKeep(); save(); render(); $("#shiftForm")?.scrollIntoView({ block: "start" });
@@ -7297,7 +7333,7 @@ window.App = {
     let read;
     try {
       const r = await receiptAsk(f.receipts);
-      read = r && Object.values(r).some(v => v != null) ? receiptMerge(f, r, todayISO()) : { error: "Couldn't find any shift numbers in that photo. Try again flat, close up and in good light, or type them in." };
+      read = r && r.dates.length > 1 ? { error: `Those receipts are from different days (${r.dates.map(shortDate).join(", ")}). Log them one shift at a time.` } : r && (r.sales != null || r.tips != null) ? receiptMerge(f, r, todayISO()) : { error: "Couldn't find any shift numbers in that photo. Try again flat, close up and in good light, or type them in." };
     } catch(e){ read = { error: aiErrorText(e) + " Your photo is saved; you can type the numbers in." }; }
     ui.receiptBusy = false; f.read = read;
     if (ui.shiftForm === f) shiftFormKeep();
@@ -7305,7 +7341,7 @@ window.App = {
   },
   receiptUse(k){
     const f = ui.shiftForm, d = f?.read?.differs.find(x => x.key === k); if (!d) return;
-    f[k] = String(d.value); f.read.differs = f.read.differs.filter(x => x !== d); f.read.filled.push(k); shiftFormKeep(); render();
+    f[k] = String(d.value); (f.auto = f.auto || {})[k] = f[k]; f.read.differs = f.read.differs.filter(x => x !== d); f.read.filled.push(k); shiftFormKeep(); render();
   },
   receiptRemove(id){
     const f = ui.shiftForm; if (!f) return;
