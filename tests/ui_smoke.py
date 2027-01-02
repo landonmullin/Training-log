@@ -1641,6 +1641,53 @@ def busy_photo_is_shrunk_to_fit_the_cloud(pw, url):
           return (await receiptShrink(await new Promise(r => c.toBlob(r, 'image/jpeg', .95)))).length; }""")
         assert 50_000 < n <= 900_000, n
 
+VEH_TXT = json.dumps({"vehicles": [
+  {"name": "Truck", "year": 2010, "make": "Ford", "model": "F-150", "vin": "TESTVIN0000000001", "oilType": "5W-30", "oilFilter": "FL-820S", "miles": 105200,
+   "log": [{"kind": "oil", "date": "2026-08-07", "miles": 100000}, {"kind": "repair", "date": "2026-06-20", "miles": 97000, "title": "AC <b>repair</b>", "parts": "Condenser", "cost": 210}], "todos": ["Radiator"]},
+  {"name": "Car", "log": []}]})
+
+@test
+def vehicles_import_log_and_due(pw, url):
+    d = base(); d["settings"]["vehEnabled"] = True
+    with app(pw, url, d) as pg:
+        pg.evaluate("App.tab('calendar')"); pg.click("text=Add your first vehicle")
+        pg.click("text=Import"); pg.fill("#vf_text", "nonsense"); pg.click("#vehForm .btn"); assert pg.input_value("#vf_text") == "nonsense"
+        pg.fill("#vf_text", VEH_TXT); pg.click("#vehForm .btn")
+        v = pg.inner_text("#view"); assert "200 mi over" in v and "TESTVIN0000000001" in v and "AC <b>repair</b>" in v and "$210.00" in v
+        pg.click("text=+ Log work or parts")
+        assert pg.input_value("#vf_parts") == "5W-30, FL-820S"                       # usual oil and filter ready to go
+        pg.fill("#vf_miles", "105300"); pg.fill("#vf_cost", "48.5"); pg.evaluate("render()"); assert pg.input_value("#vf_miles") == "105300"
+        pg.click("text=Save entry")
+        assert "5,000 mi left" in pg.inner_text("#view") and len(stored(pg)["vehicles"][0]["log"]) == 3
+        pg.click("text=+ Log work or parts"); pg.select_option("#vf_kind", "part"); assert pg.input_value("#vf_parts") == ""
+        pg.click("text=Save entry"); assert len(stored(pg)["vehicles"][0]["log"]) == 3   # needs to say what it was
+        pg.fill("#vf_title", "Radiator"); pg.click("text=Save entry"); assert stored(pg)["vehicles"][0]["log"][3]["kind"] == "part"
+        pg.fill("#vehOdo", "90000"); pg.click("text=Update"); assert stored(pg)["vehicles"][0]["miles"] == 105200   # can't go backwards
+        pg.fill("#vehOdo", "106000"); pg.click("text=Update"); assert "4,300 mi left" in pg.inner_text("#view")
+        pg.click("[role=checkbox]"); assert stored(pg)["vehicles"][0]["todos"][0]["done"] is True
+        pg.fill("#vehTodoNew", "Trans fluid"); pg.press("#vehTodoNew", "Enter"); assert len(stored(pg)["vehicles"][0]["todos"]) == 2
+        pg.evaluate("App.tab('calendar')"); h = pg.inner_text("#vehHome"); assert "106,000 mi" in h and "1 to do" in h
+        pg.click("#vehHome >> text=Car"); assert "none logged yet" in pg.inner_text("#view")
+
+@test
+def vehicles_add_edit_delete_by_hand(pw, url):
+    d = base(); d["settings"]["vehEnabled"] = True
+    with app(pw, url, d) as pg:
+        pg.evaluate("App.tab('vehicles')"); pg.click("text=+ Vehicle"); pg.click("text=Save vehicle"); assert stored(pg).get("vehicles", []) == []
+        pg.fill("#vf_model", "RAV4"); pg.fill("#vf_plate", "abc123"); pg.fill("#vf_tireEvery", ""); pg.click("text=Save vehicle")
+        v = stored(pg)["vehicles"][0]; assert v["name"] == "RAV4" and v["plate"] == "ABC123" and v["tireEvery"] == 0 and "type" not in v
+        assert "Tire rotation" not in pg.inner_text("#view")
+        pg.click("text=edit"); assert pg.input_value("#vf_plate") == "ABC123"
+        pg.click("text=delete this vehicle"); pg.click("text=tap again to delete"); assert stored(pg)["vehicles"] == []
+
+@test
+def vehicles_off_by_default_for_others_on_for_landon(pw, url):
+    with app(pw, url, base()) as pg:
+        pg.evaluate("App.tab('calendar')"); assert pg.locator("#vehHome").count() == 0
+        pg.evaluate("App.tab('settings')"); pg.click("button[aria-label='Vehicles']"); pg.click("text=Open vehicles"); assert "No vehicles yet" in pg.inner_text("#view")
+    with app(pw, url, backup_seed()) as pg:
+        pg.evaluate("App.tab('calendar')"); assert pg.locator("#vehHome").count() == 1
+
 # --- tests above this line ---
 
 def main():

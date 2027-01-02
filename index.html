@@ -200,10 +200,10 @@
 <script>
 "use strict";
 // ================= data =================
-const APP_VERSION = 110;
+const APP_VERSION = 111;
 const DRAFT_KEY = "ftrack-draft-v1";
 const KEY = "ftrack-data-v2";
-const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], events:[], customExercises:[], foods:[], foodLog:[],
+const EMPTY = { lifts:[], cardio:[], weights:[], nutrition:[], steps:[], todos:[], shifts:[], vehicles:[], events:[], customExercises:[], foods:[], foodLog:[],
   school:{ classes:[], tasks:[], dates:[], sessions:[], assignments:[], schedule:[] } };
 const TYPE_META = {
   run:{label:"Run",emoji:"🏃"},
@@ -258,6 +258,7 @@ for (const k of Object.keys(EMPTY)) if (Array.isArray(EMPTY[k]) && !Array.isArra
 if (typeof data.settings !== "object" || !data.settings) data.settings = { kcalTarget:null, proteinTarget:null };
 if (typeof data.settings.todoEnabled === "undefined") data.settings.todoEnabled = true;
 if (typeof data.settings.payEnabled === "undefined") data.settings.payEnabled = false;
+if (typeof data.settings.vehEnabled === "undefined") data.settings.vehEnabled = /^landon\b/i.test(String(data.crew?.name || "").trim());
 if (typeof data.settings.schoolEnabled === "undefined") data.settings.schoolEnabled = false;
 if (typeof data.settings.scheduleEnabled === "undefined") data.settings.scheduleEnabled = false;
 if (typeof data.settings.programEnabled === "undefined") data.settings.programEnabled = false;
@@ -1737,7 +1738,7 @@ const ui = {
   classPick: {}, classPickerOpen: null, classSearch: "", focusClassSearch: false,
   groceryLists: null, groceryItems: null, groceryOpenId: null, groceryNewOpen: false, groceryPick: [],
   updateMsg: null, updateReady: null, draftRestored: false,
-  payPeriod: null, payYtdOpen: false,
+  payPeriod: null, payYtdOpen: false, vehId: null, vehForm: null, vehKind: null,
   shiftForm: (() => { try { return JSON.parse(localStorage.getItem("ftrack-shift-form")); } catch(e){ return null; } })(),
   expandedLifts: new Set(),
   confirmKey: null, pendingRestore: null,
@@ -1759,7 +1760,7 @@ const ui = {
 function render(){
   taSprite();
   renderNav();
-  const v = { calendar:renderCalendar, lift:renderLift, cardio:renderCardio, food:renderFood, weight:renderWeight, progress:renderProgress, todo:renderTodo, settings:renderSettings, pay:renderPay, school:renderSchool, planner:renderPlanner }[ui.tab];
+  const v = { calendar:renderCalendar, lift:renderLift, cardio:renderCardio, food:renderFood, weight:renderWeight, progress:renderProgress, todo:renderTodo, settings:renderSettings, pay:renderPay, vehicles:renderVehicles, school:renderSchool, planner:renderPlanner }[ui.tab];
   $("#view").innerHTML = v() + celebrateHTML();
   afterRender();
 }
@@ -2027,10 +2028,11 @@ const CAL_SECTIONS = {
   steps: { name: "Step goal", note: "today's steps vs your goal" },
   rank: { name: "Level", note: "rank and XP bar" },
   classes: { name: "Today's classes", note: "only when School is on" },
+  vehicles: { name: "Vehicles", note: "what's due on each vehicle" },
   events: { name: "Recent events", note: "crew activity and your streak" },
   calendar: { name: "Calendar & day details", note: "month grid and the tapped day" },
 };
-const CAL_DEFAULT = ["schedule", "program", "steps", "rank", "classes", "events", "calendar"];
+const CAL_DEFAULT = ["schedule", "program", "steps", "rank", "classes", "vehicles", "events", "calendar"];
 function calLayout(){
   const L = data.settings.calLayout || {};
   const order = (L.order || []).filter(k => CAL_SECTIONS[k]);
@@ -2078,6 +2080,7 @@ function calSectionApplies(k){
   if (k === "schedule") return !!s.scheduleEnabled;
   if (k === "program") return !!s.programEnabled;
   if (k === "classes") return !!s.schoolEnabled;
+  if (k === "vehicles") return !!s.vehEnabled;
   if (k === "steps") return stepsInUse();
   return true;
 }
@@ -2308,6 +2311,7 @@ function renderCalendar(){
   const parts = {
     schedule: () => planCard, program: () => progCalendarCardHTML(), rank: () => rankStrip, classes: () => todaySched, events: () => eventsCard,
     steps: () => stepsInUse() ? stepsWidgetHTML() : "",
+    vehicles: () => data.settings.vehEnabled ? vehHomeHTML() : "",
     calendar: () => calendarHTML,
   };
   const calendarHTML = `<div class="card">
@@ -4196,6 +4200,55 @@ function hoursBetween(inT, outT){
 }
 function fmtClock(t){ const [h, m] = String(t).split(":").map(Number); return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`; }
 function fmtElapsed(ms){ const m = Math.max(0, Math.floor(ms / 60000)); return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`; }
+// ---------- vehicles ----------
+const VEH_KINDS = { oil: "Oil change", tires: "Tires", repair: "Repair", part: "Parts bought", other: "Other" };
+const VEH_TEXT = ["name", "make", "model", "trim", "engine", "vin", "plate", "oilType", "oilQty", "oilFilter", "tireSize", "notes"];
+function vehNew(id){ return { id, ...Object.fromEntries(VEH_TEXT.map(k => [k, ""])), year: "", miles: 0, milesDate: null, oilEvery: 5000, oilMonths: 6, tireEvery: 5000, todos: [], log: [] }; }
+function vehMiles(v){ return Math.max(+v.miles || 0, ...(v.log || []).map(l => +l.miles || 0)); }
+function vehAddMonths(iso, n){
+  const [y, m, d] = iso.split("-").map(Number), t = y * 12 + m - 1 + n, yy = Math.floor(t / 12), mm = t % 12, last = new Date(Date.UTC(yy, mm + 1, 0)).getUTCDate();
+  return `${yy}-${String(mm + 1).padStart(2, "0")}-${String(Math.min(d, last)).padStart(2, "0")}`;
+}
+// what's coming up: due by miles or by date, whichever comes first
+function vehDue(v, today){
+  const now = vehMiles(v), out = [];
+  for (const [key, label, every, months] of [["oil", "Oil change", +v.oilEvery || 0, +v.oilMonths || 0], ["tires", "Tire rotation", +v.tireEvery || 0, 0]]){
+    if (!every && !months) continue;
+    const last = (v.log || []).filter(l => l.kind === key).sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : (+b.miles || 0) - (+a.miles || 0))[0];
+    if (!last){ out.push({ key, label, status: "none" }); continue; }
+    const atMiles = every && +last.miles ? +last.miles + every : null, byDate = months ? vehAddMonths(last.date, months) : null;
+    const milesLeft = atMiles == null ? null : atMiles - now, daysLeft = byDate ? progDaysBetween(today, byDate) : null;
+    const status = (milesLeft != null && milesLeft <= 0) || (daysLeft != null && daysLeft <= 0) ? "due" : (milesLeft != null && milesLeft <= 500) || (daysLeft != null && daysLeft <= 14) ? "soon" : "ok";
+    out.push({ key, label, status, last, atMiles, byDate, milesLeft, daysLeft });
+  }
+  return out;
+}
+// add vehicles / history from text Claude wrote. Fills blanks and adds new entries; never overwrites or duplicates.
+function vehImport(list, text, uid){
+  let j = null; const m = String(text || "").match(/\{[\s\S]*\}/);
+  if (m) for (const t of [m[0], m[0].replace(/[\u201c\u201d]/g, '"')]) if (!j) try { j = JSON.parse(t); } catch(e){}
+  const src = (Array.isArray(j?.vehicles) ? j.vehicles : []).filter(x => x && typeof x === "object" && String(x.name || x.vin || "").trim());
+  if (!src.length) return null;
+  const num = x => { const n = parseFloat(String(x ?? "").replace(/[$,\s]/g, "")); return n > 0 ? n : 0; }, str = (x, n) => String(x ?? "").trim().slice(0, n);
+  const key = x => str(x, 300).toLowerCase(), isDate = d => /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(String(d || "")), r = { added: 0, entries: 0, todos: 0, skipped: 0, id: null };
+  for (const x of src){
+    const vin = str(x.vin, 40).replace(/\s/g, "").toUpperCase();
+    let v = list.find(o => vin && o.vin === vin) || list.find(o => x.name && key(o.name) === key(x.name));
+    if (!v){ v = vehNew(uid()); list.push(v); r.added++; for (const k of ["oilEvery", "oilMonths", "tireEvery"]) if (x[k] != null) v[k] = num(x[k]); }
+    r.id = r.id || v.id;
+    for (const k of VEH_TEXT) if (!v[k] && x[k] != null) v[k] = k === "vin" ? vin : str(x[k], k === "notes" ? 2000 : 120);
+    if (!v.year && num(x.year)) v.year = String(num(x.year));
+    if (num(x.miles) > (+v.miles || 0)){ v.miles = num(x.miles); v.milesDate = isDate(x.milesDate) ? x.milesDate : null; }
+    for (const e of Array.isArray(x.log) ? x.log : []){
+      if (!e || !isDate(e.date)){ r.skipped++; continue; }
+      const l = { id: uid(), kind: VEH_KINDS[e.kind] ? e.kind : "repair", date: e.date, miles: num(e.miles), title: str(e.title, 120), parts: str(e.parts, 1000), cost: num(e.cost), notes: str(e.notes, 2000) };
+      if (v.log.some(o => o.date === l.date && o.kind === l.kind && key(o.title) === key(l.title))) continue;
+      v.log.push(l); r.entries++;
+    }
+    for (const t of Array.isArray(x.todos) ? x.todos : []){ const text = str(t, 300); if (text && !v.todos.some(o => key(o.text) === key(text))){ v.todos.push({ id: uid(), text, done: false }); r.todos++; } }
+  }
+  return r;
+}
 // @food-core-end
 // ----- food: view-only day card, calendar card, Cronometer sync -----
 const NUTRI_SOURCE = { health: "from Cronometer · Apple Health sync", cronometer: "from a Cronometer CSV import", log: "logged in this app", manual: "entered manually" };
@@ -4941,6 +4994,93 @@ function shiftFormHTML(){
 }
 setInterval(() => { const el = document.querySelector("#clockRun"); if (el && data.payClock) el.textContent = fmtElapsed(Date.now() - data.payClock.at); }, 10000);
 
+// ----- vehicles -----
+const VEH_COLOR = { due: "var(--danger)", soon: "#E8590C", ok: "#2B8A3E", none: "var(--sub)" };
+const vehNum = n => Math.round(+n || 0).toLocaleString();
+const vehSub = v => [[v.year, v.make, v.model, v.trim].filter(Boolean).join(" "), v.engine].filter(Boolean).join(" · ");
+function vehDueText(d){
+  if (d.status === "none") return "none logged yet";
+  const bits = [];
+  if (d.milesLeft != null) bits.push(d.milesLeft > 0 ? `${vehNum(d.milesLeft)} mi left` : d.milesLeft === 0 ? "due now" : `${vehNum(-d.milesLeft)} mi over`);
+  if (d.byDate) bits.push(d.daysLeft > 0 ? `by ${prettyDate(d.byDate)}` : `was due ${prettyDate(d.byDate)}`);
+  return bits.join(" · ") || "no mileage logged";
+}
+function vehHomeHTML(){
+  const rows = data.vehicles.map(v => {
+    const due = vehDue(v, todayISO()), hot = due.filter(d => d.status === "due" || d.status === "soon"), open = v.todos.filter(t => !t.done).length;
+    const line = hot.length ? hot.map(d => `<span style="color:${VEH_COLOR[d.status]};font-weight:700">${d.label} ${d.status === "due" ? "due" : "soon"}</span>`).join(" · ") : `<span style="color:var(--sub)">Nothing due</span>`;
+    return `<button onclick="App.vehOpen('${v.id}')" style="display:flex;width:100%;justify-content:space-between;align-items:center;gap:10px;background:none;border:none;border-top:1px solid var(--grid);padding:10px 0;text-align:left;color:var(--ink);font-family:var(--body);cursor:pointer">
+      <span style="min-width:0"><b style="font-size:15px">${esc(v.name || vehSub(v))}</b><span style="display:block;font-size:12px;margin-top:2px">${line}${open ? `<span style="color:var(--sub)"> · ${open} to do</span>` : ""}</span></span>
+      <span style="font-family:var(--mono);font-size:12px;color:var(--sub);white-space:nowrap">${vehMiles(v) ? vehNum(vehMiles(v)) + " mi" : ""} ›</span></button>`;
+  }).join("");
+  return `<div class="card" id="vehHome" style="padding-bottom:4px"><div class="lbl" style="margin-bottom:8px">Vehicles</div>${rows || `<button class="linkbtn" style="padding:4px 0 12px" onclick="App.tab('vehicles')">Add your first vehicle ›</button>`}</div>`;
+}
+function vehField(k, label, opt = {}){
+  const f = ui.vehForm;
+  return `<div style="flex:${opt.flex || 1};min-width:0"><label class="lbl" for="vf_${k}" style="display:block">${label}</label>${opt.area ? `<textarea id="vf_${k}" rows="3" oninput="App.vehF('${k}',this.value)">${esc(f[k] ?? "")}</textarea>`
+    : `<input id="vf_${k}" ${opt.type === "date" ? `type="date"` : opt.num ? `type="number" inputmode="decimal"` : `autocomplete="off"${opt.caps ? ` autocapitalize="characters" spellcheck="false" class="mono"` : ""}`} value="${esc(f[k] ?? "")}" ${opt.type === "date" ? `onchange` : `oninput`}="App.vehF('${k}',this.value)">`}</div>`;
+}
+const vehRow = (...x) => `<div style="display:flex;gap:8px;margin-bottom:10px">${x.join("")}</div>`;
+function vehFormHTML(){
+  const f = ui.vehForm, head = t => `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b>${t}</b><button onclick="App.vehCancel()" style="background:none;border:none;color:var(--sub);font-size:13px;cursor:pointer;padding:8px">cancel</button></div>`;
+  if (f.type === "import") return `<div class="card" id="vehForm">${head("Import vehicle info")}
+    <div style="font-size:13px;color:var(--sub);line-height:1.45;margin-bottom:8px">Paste the text Claude gave you. It adds new entries and fills in blanks; nothing you already have is changed.</div>
+    <textarea id="vf_text" rows="6" aria-label="Text from Claude" oninput="App.vehF('text',this.value)">${esc(f.text || "")}</textarea>
+    <button class="btn ink" style="margin-top:10px" onclick="App.vehImportGo()">Import</button></div>`;
+  if (f.type === "veh") return `<div class="card" id="vehForm">${head(f.id ? "Edit vehicle" : "Add a vehicle")}
+    ${vehRow(vehField("name", "Name"))}
+    ${vehRow(vehField("year", "Year", { num: 1 }), vehField("make", "Make", { flex: 2 }))}
+    ${vehRow(vehField("model", "Model"), vehField("trim", "Trim"))}
+    ${vehRow(vehField("engine", "Engine"), vehField("plate", "License plate", { caps: 1 }))}
+    ${vehRow(vehField("vin", "VIN", { caps: 1 }))}
+    ${vehRow(vehField("oilType", "Oil"))}
+    ${vehRow(vehField("oilFilter", "Oil filter"), vehField("oilQty", "Oil amount"))}
+    ${vehRow(vehField("tireSize", "Tire size"))}
+    <div style="font-size:12px;color:var(--sub);margin:4px 0 8px">Remind me every (leave blank for none):</div>
+    ${vehRow(vehField("oilEvery", "Oil · miles", { num: 1 }), vehField("oilMonths", "Oil · months", { num: 1 }), vehField("tireEvery", "Rotation · miles", { num: 1 }))}
+    ${vehRow(vehField("notes", "Notes", { area: 1 }))}
+    <button class="btn ink" onclick="App.vehSave()">Save vehicle</button>
+    ${f.id ? `<div style="text-align:center;margin-top:10px">${delBtn("veh-" + f.id, `App.vehDel('${f.id}')`, "delete this vehicle and its history")}</div>` : ""}</div>`;
+  return `<div class="card" id="vehForm" style="scroll-margin-top:84px">${head(f.id ? "Edit entry" : "Log work or parts")}
+    ${vehRow(`<div style="flex:1;min-width:0"><label class="lbl" for="vf_kind" style="display:block">Type</label><select id="vf_kind" onchange="App.vehKind(this.value)">${Object.entries(VEH_KINDS).map(([k, l]) => `<option value="${k}" ${f.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>`, vehField("date", "Date", { type: "date" }))}
+    ${vehRow(vehField("title", f.kind === "oil" ? "Title (optional)" : f.kind === "tires" ? "Rotation, new tires, etc." : "What was it", { flex: 2 }))}
+    ${vehRow(vehField("miles", "Mileage", { num: 1 }), vehField("cost", "Cost ($)", { num: 1 }))}
+    ${vehRow(vehField("parts", f.kind === "oil" ? "Oil & filter used" : "Parts & part numbers", { area: 1 }))}
+    ${vehRow(vehField("notes", "Notes", { area: 1 }))}
+    <button class="btn ink" onclick="App.vehLogSave()">${f.id ? "Save changes" : "Save entry"}</button></div>`;
+}
+function renderVehicles(){
+  const list = data.vehicles, v = list.find(x => x.id === ui.vehId) || list[0];
+  const form = t => ui.vehForm && ui.vehForm.type === t ? vehFormHTML() : "";
+  let html = `<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:10px">${list.map(x => `<button onclick="App.vehOpen('${x.id}')" aria-pressed="${x === v}" style="flex:none;padding:10px 16px;border-radius:10px;border:1px solid ${x === v ? "var(--ink)" : "var(--line)"};background:${x === v ? "var(--ink)" : "var(--card)"};color:${x === v ? "var(--card)" : "var(--ink)"};font-weight:700;font-size:14px;font-family:var(--body);cursor:pointer">${esc(x.name || vehSub(x))}</button>`).join("")}
+    <button onclick="App.vehEdit()" style="flex:none;padding:10px 14px;border-radius:10px;border:1px dashed var(--line);background:none;color:var(--ink);font-weight:700;font-size:14px;font-family:var(--body);cursor:pointer">+ Vehicle</button>
+    <button onclick="App.vehImportOpen()" style="flex:none;padding:10px 14px;border-radius:10px;border:1px dashed var(--line);background:none;color:var(--ink);font-weight:700;font-size:14px;font-family:var(--body);cursor:pointer">Import</button></div>`;
+  html += form("import") + form("veh");
+  if (!v) return html + (ui.vehForm ? "" : `<div class="card muted">No vehicles yet. Add one, or import info Claude wrote for you.</div>`);
+  const due = vehDue(v, todayISO()), line = `display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--grid);font-size:14px`;
+  html += `<div class="card"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px"><div><div class="h2" style="margin:0">${esc(v.name || "Vehicle")}</div><div style="font-size:13px;color:var(--sub);margin-top:2px">${esc(vehSub(v))}</div></div></div>
+    <div style="display:flex;align-items:flex-end;gap:8px;margin:12px 0"><div style="flex:1"><label class="lbl" for="vehOdo" style="display:block">Mileage${v.milesDate && +v.miles === vehMiles(v) ? ` · as of ${shortDate(v.milesDate)}` : ""}</label><input id="vehOdo" class="mono" type="number" inputmode="numeric" value="${vehMiles(v) || ""}"></div>
+      <button class="btn" style="width:auto;margin:0;padding:11px 16px;background:transparent;border:1px solid var(--ink);color:var(--ink)" onclick="App.vehOdo('${v.id}')">Update</button></div>
+    ${due.map(d => `<div style="${line}"><span><b>${d.label}</b>${d.last ? `<span style="display:block;font-size:12px;color:var(--sub)">last ${prettyDate(d.last.date)}${+d.last.miles ? ` at ${vehNum(d.last.miles)}` : ""}${d.atMiles ? ` · next at ${vehNum(d.atMiles)}` : ""}</span>` : ""}</span><span style="text-align:right;font-weight:700;color:${VEH_COLOR[d.status]}">${vehDueText(d)}</span></div>`).join("")}</div>`;
+  html += `<button class="btn ink" style="margin-bottom:12px" onclick="App.vehLog('${v.id}')">+ Log work or parts</button>` + form("log");
+  html += `<div class="card"><div class="lbl" style="margin-bottom:6px">To do</div>
+    ${v.todos.map(t => `<div style="display:flex;align-items:center;gap:10px;padding:6px 0"><button onclick="App.vehTodo('${v.id}','${t.id}')" role="checkbox" aria-checked="${t.done}" aria-label="${esc(t.text)}" style="width:26px;height:26px;border-radius:50%;flex:none;cursor:pointer;font-weight:700;color:#fff;border:2px solid ${t.done ? "#2B8A3E" : "var(--line)"};background:${t.done ? "#2B8A3E" : "var(--card)"}">${t.done ? "✓" : ""}</button><span style="flex:1;font-size:15px;overflow-wrap:anywhere;${t.done ? "color:var(--sub);text-decoration:line-through" : ""}">${esc(t.text)}</span><button class="todo-x" onclick="App.vehTodoDel('${v.id}','${t.id}')" aria-label="Remove ${esc(t.text)}">✕</button></div>`).join("")}
+    <div style="display:flex;gap:8px;margin-top:6px"><input id="vehTodoNew" aria-label="New to-do" placeholder="Add something to do" enterkeyhint="done" onkeydown="if(event.key==='Enter')App.vehTodoAdd('${v.id}')"><button class="btn ink" style="width:auto;margin:0;padding:10px 16px" onclick="App.vehTodoAdd('${v.id}')">Add</button></div></div>`;
+  const info = [["VIN", v.vin, 1], ["License plate", v.plate, 1], ["Oil", v.oilType], ["Oil filter", v.oilFilter], ["Oil amount", v.oilQty], ["Tire size", v.tireSize]];
+  html += `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center"><div class="lbl" style="margin:0">Info</div><button class="linkbtn" style="font-size:13px" onclick="App.vehEdit('${v.id}')">edit</button></div>
+    ${info.map(([l, x, cp], i) => `<div style="${line}"><span style="color:var(--sub)">${l}</span><span style="text-align:right;overflow-wrap:anywhere;font-weight:600">${x ? `<span id="vi_${i}" ${cp ? `style="font-family:var(--mono)"` : ""}>${esc(x)}</span>${cp ? ` <button class="linkbtn" style="font-size:12px;padding:0 0 0 6px" onclick="App.copyText('vi_${i}')">copy</button>` : ""}` : `<span style="color:var(--sub);font-weight:400">not added</span>`}</span></div>`).join("")}
+    ${v.notes ? `<div style="font-size:14px;line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;border-top:1px solid var(--grid);padding-top:8px">${esc(v.notes)}</div>` : ""}</div>`;
+  const log = [...v.log].sort((a, b) => a.date < b.date ? 1 : a.date > b.date ? -1 : 0), kinds = Object.keys(VEH_KINDS).filter(k => log.some(l => l.kind === k)), pick = kinds.includes(ui.vehKind) ? ui.vehKind : null;
+  const shown = pick ? log.filter(l => l.kind === pick) : log, spent = shown.reduce((a, l) => a + (+l.cost || 0), 0);
+  html += `<div style="display:flex;justify-content:space-between;align-items:baseline;margin:16px 2px 8px"><div class="lbl" style="margin:0">History</div>${spent ? `<span style="font-family:var(--mono);font-size:12px;color:var(--sub)">${money(spent)} logged</span>` : ""}</div>
+    ${kinds.length > 1 ? `<div style="display:flex;gap:6px;overflow-x:auto;margin-bottom:10px">${[[null, "All"], ...kinds.map(k => [k, VEH_KINDS[k]])].map(([k, l]) => `<button onclick="App.vehFilter(${k ? `'${k}'` : "null"})" aria-pressed="${pick === k}" style="flex:none;padding:8px 12px;border-radius:16px;border:1px solid var(--line);font-size:12px;font-weight:700;font-family:var(--body);cursor:pointer;background:${pick === k ? "var(--ink)" : "var(--card)"};color:${pick === k ? "var(--card)" : "var(--ink)"}">${l}</button>`).join("")}</div>` : ""}
+    ${shown.map(l => `<div class="card"><div style="display:flex;justify-content:space-between;gap:10px"><b>${esc(l.title || VEH_KINDS[l.kind])}</b>${+l.cost ? `<span style="font-family:var(--mono);font-weight:700">${money(+l.cost)}</span>` : ""}</div>
+      <div style="font-family:var(--mono);font-size:12px;color:var(--sub);margin-top:2px">${prettyDate(l.date)}${+l.miles ? ` · ${vehNum(l.miles)} mi` : ""}${l.title ? ` · ${VEH_KINDS[l.kind].toLowerCase()}` : ""}</div>
+      ${[l.parts, l.notes].filter(Boolean).map(t => `<div style="font-size:14px;line-height:1.45;margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere">${esc(t)}</div>`).join("")}
+      <div style="display:flex;justify-content:flex-end;gap:16px;align-items:center;margin-top:4px"><button class="linkbtn" style="font-size:13px" onclick="App.vehLog('${v.id}','${l.id}')">edit</button>${delBtn("vl-" + l.id, `App.vehLogDel('${v.id}','${l.id}')`)}</div></div>`).join("") || `<div class="card muted">Nothing logged yet.</div>`}`;
+  return html;
+}
+
 // ----- pay tracker -----
 function renderPay(){
   const startIso = ui.payPeriod || payPeriodStart(todayISO());
@@ -5383,10 +5523,12 @@ function renderSettings(){
     ${Object.entries(TYPE_META).map(([k,v])=>setRow(`${v.emoji} ${v.label}`, "", !!s.cardioTypes[k], `App.toggleCardioType('${k}')`)).join("")}
     <div style="font-size:12px;color:var(--sub);margin-top:8px">Turning one off hides it from the logging menus — activities you already logged stay visible everywhere.</div>
   </div>`);
-  html += setGroup("feat", "Features", "to-do, pay, workout plans, schedule, school, assistant", `  <div class="card">
+  html += setGroup("feat", "Features", "to-do, pay, vehicles, workout plans, schedule, school, assistant", `  <div class="card">
     <div class="lbl" style="margin-bottom:8px">Features</div>
     ${setRow("To-do list", "Checklist button in the top bar", !!s.todoEnabled, "App.toggleTodoFeature()")}
     ${setRow("Pay tracker", "Log restaurant shifts & pay periods", !!s.payEnabled, "App.togglePayFeature()")}
+    ${setRow("Vehicles", "Maintenance, repairs, parts & info for each vehicle", !!s.vehEnabled, "App.toggleVehFeature()")}
+    ${s.vehEnabled?`<button onclick="App.tab('vehicles')" style="background:none;border:none;color:var(--cardio);font-size:12px;font-weight:700;cursor:pointer;padding:0 0 8px;font-family:var(--body)">Open vehicles \u203A</button>`:""}
     ${setRow("Strength program", "Bench, squat & pull-up plan with checkboxes and automatic progression", !!s.programEnabled, "App.toggleProgramFeature()")}
     ${setRow("Daily schedule", "Your routine for the day at the top of the calendar", !!s.scheduleEnabled, "App.toggleScheduleFeature()")}
     ${s.scheduleEnabled?`<button onclick="App.tab('planner')" style="background:none;border:none;color:var(--cardio);font-size:12px;font-weight:700;cursor:pointer;padding:0 0 8px;font-family:var(--body)">Edit weekly schedule \u203A</button>`:""}
@@ -6216,7 +6358,7 @@ function afterRender(){
 
 // ================= actions =================
 window.App = {
-  tab(t){ if(t==="todo" && !data.settings.todoEnabled) return; if(t==="pay" && !data.settings.payEnabled) return; if(t==="school" && !data.settings.schoolEnabled) return; if(t==="planner" && !data.settings.scheduleEnabled) return; if(t==="planner"){ ui.planEdit=null; if(!ui.planDow){ const dw=PLAN_DOW[new Date().getDay()]; ui.planDow=dw; } } if(t==="school") ui.schoolTab="cal"; ui.tab=t; ui.confirmKey=null; if(t==="progress") ui.trendView=null; render(); },
+  tab(t){ if(t==="todo" && !data.settings.todoEnabled) return; if(t==="pay" && !data.settings.payEnabled) return; if(t==="vehicles" && !data.settings.vehEnabled) return; if(t==="school" && !data.settings.schoolEnabled) return; if(t==="planner" && !data.settings.scheduleEnabled) return; if(t==="planner"){ ui.planEdit=null; if(!ui.planDow){ const dw=PLAN_DOW[new Date().getDay()]; ui.planDow=dw; } } if(t==="school") ui.schoolTab="cal"; ui.tab=t; ui.confirmKey=null; if(t==="progress") ui.trendView=null; render(); },
   month(dir){ let {y,m}=ui.ym; m+=dir; if(m<0){m=11;y--;} if(m>11){m=0;y++;} ui.ym={y,m}; render(); },
   selDay(iso){ ui.selected=iso; ui.confirmKey=null; render(); },
   toggleLift(id){ ui.expandedLifts.has(id) ? ui.expandedLifts.delete(id) : ui.expandedLifts.add(id); render(); },
@@ -7328,6 +7470,70 @@ window.App = {
     };
     document.body.appendChild(el);
   },
+  // vehicles
+  toggleVehFeature(){ data.settings.vehEnabled = !data.settings.vehEnabled; save(); render(); },
+  vehOpen(id){ ui.vehId = id; ui.vehForm = null; ui.vehKind = null; if (ui.tab !== "vehicles") window.scrollTo(0, 0); App.tab("vehicles"); },
+  vehF(k, v){ if (ui.vehForm) ui.vehForm[k] = v; },
+  vehCancel(){ ui.vehForm = null; render(); },
+  vehFilter(k){ ui.vehKind = k; render(); },
+  vehImportOpen(){ ui.vehForm = { type: "import", text: "" }; render(); window.scrollTo(0, 0); },
+  vehImportGo(){
+    const r = vehImport(data.vehicles, ui.vehForm?.text, uid);
+    if (!r){ toast("That doesn't look like vehicle info. Copy the whole block.", true); return; }
+    ui.vehForm = null; ui.vehId = r.id; save(); render();
+    const n = (k, w) => k ? `${k} ${w}${k > 1 ? "s" : ""}` : null;
+    toast([n(r.added, "vehicle"), r.entries ? `${r.entries} history ${r.entries > 1 ? "entries" : "entry"}` : null, n(r.todos, "to-do")].filter(Boolean).join(", ").replace(/^(?=.)/, "Added ") || "Already up to date");
+  },
+  vehEdit(id){
+    const v = id && data.vehicles.find(x => x.id === id);
+    ui.vehForm = { ...(v ? structuredClone(v) : { ...vehNew(null) }), type: "veh" };
+    for (const k of ["oilEvery", "oilMonths", "tireEvery"]) ui.vehForm[k] = ui.vehForm[k] || "";
+    render(); window.scrollTo(0, 0);
+  },
+  vehSave(){
+    const f = ui.vehForm; if (!f) return;
+    const t = k => String(f[k] ?? "").trim();
+    if (!t("name") && !t("model")){ toast("Give it a name or a model", true); return; }
+    let v = f.id && data.vehicles.find(x => x.id === f.id);
+    if (!v){ v = vehNew(uid()); data.vehicles.push(v); }
+    for (const k of VEH_TEXT) v[k] = t(k);
+    v.vin = v.vin.replace(/\s/g, "").toUpperCase(); v.plate = v.plate.toUpperCase(); v.year = t("year"); if (!v.name) v.name = v.model;
+    for (const k of ["oilEvery", "oilMonths", "tireEvery"]) v[k] = Math.max(0, parseFloat(f[k]) || 0);
+    ui.vehForm = null; ui.vehId = v.id; save(); toast("Saved ✓"); render();
+  },
+  vehDel(id){ if (!confirmDel("veh-" + id)) return; data.vehicles = data.vehicles.filter(v => v.id !== id); ui.vehForm = null; ui.vehId = null; save(); toast("Vehicle deleted"); render(); },
+  vehOdo(id){
+    const v = data.vehicles.find(x => x.id === id), n = Math.round(parseFloat($("#vehOdo").value) || 0); if (!v) return;
+    const logged = Math.max(0, ...v.log.map(l => +l.miles || 0));
+    if (!n || n < logged){ toast(n ? `Your history already has ${vehNum(logged)} miles` : "Enter the mileage", true); return; }
+    v.miles = n; v.milesDate = todayISO(); save(); toast("Mileage updated ✓"); render();
+  },
+  vehLog(vid, id){
+    const v = data.vehicles.find(x => x.id === vid); if (!v) return;
+    const l = id && v.log.find(x => x.id === id);
+    ui.vehId = vid;
+    ui.vehForm = l ? { ...l, type: "log", vid, miles: l.miles || "", cost: l.cost || "" } : { type: "log", vid, id: null, kind: "oil", date: todayISO(), title: "", miles: "", cost: "", parts: [v.oilType, v.oilFilter].filter(Boolean).join(", "), notes: "" };
+    render(); $("#vehForm")?.scrollIntoView({ block: "start" });
+  },
+  vehKind(k){
+    const f = ui.vehForm, v = data.vehicles.find(x => x.id === f?.vid); if (!v) return;
+    const usual = [v.oilType, v.oilFilter].filter(Boolean).join(", ");
+    if (k === "oil" && !f.parts) f.parts = usual; else if (f.kind === "oil" && k !== "oil" && f.parts === usual) f.parts = "";
+    f.kind = k; render();
+  },
+  vehLogSave(){
+    const f = ui.vehForm, v = data.vehicles.find(x => x.id === f?.vid); if (!v) return;
+    const title = String(f.title || "").trim();
+    if (!f.date){ toast("Pick a date", true); return; }
+    if (!title && f.kind !== "oil" && f.kind !== "tires"){ toast("Say what it was", true); return; }
+    const l = { id: f.id || uid(), kind: f.kind, date: f.date, miles: Math.max(0, Math.round(parseFloat(f.miles) || 0)), title, parts: String(f.parts || "").trim(), cost: Math.max(0, parseFloat(f.cost) || 0), notes: String(f.notes || "").trim() };
+    const i = v.log.findIndex(x => x.id === l.id); if (i >= 0) v.log[i] = l; else v.log.push(l);
+    ui.vehForm = null; ui.vehKind = null; save(); toast("Saved ✓"); render();
+  },
+  vehLogDel(vid, id){ if (!confirmDel("vl-" + id)) return; const v = data.vehicles.find(x => x.id === vid); v.log = v.log.filter(l => l.id !== id); save(); toast("Deleted"); render(); },
+  vehTodoAdd(vid){ const t = $("#vehTodoNew").value.trim(), v = data.vehicles.find(x => x.id === vid); if (!t || !v) return; v.todos.push({ id: uid(), text: t, done: false }); save(); render(); },
+  vehTodo(vid, id){ const t = data.vehicles.find(x => x.id === vid)?.todos.find(x => x.id === id); if (!t) return; t.done = !t.done; save(); render(); },
+  vehTodoDel(vid, id){ const v = data.vehicles.find(x => x.id === vid); v.todos = v.todos.filter(t => t.id !== id); save(); render(); },
   togglePayFeature(){
     data.settings.payEnabled = !data.settings.payEnabled;
     if (!data.settings.payEnabled && ui.tab==="pay") ui.tab="settings";
